@@ -576,7 +576,8 @@ class Library(Store):
         out = []
         if prefer:
             qs = ",".join("?" * len(prefer))
-            out = [r[0] for r in self.conn.execute(f"SELECT s.id FROM songs s WHERE {missing} AND s.id IN ({qs})", prefer)]
+            missing_preferred = {r[0] for r in self.conn.execute(f"SELECT s.id FROM songs s WHERE {missing} AND s.id IN ({qs})", prefer)}
+            out = list(dict.fromkeys(sid for sid in prefer if sid in missing_preferred))
         if len(out) < limit:
             have = set(out)
             for r in self.conn.execute(base + " LIMIT ?", (int(limit) * 2,)):
