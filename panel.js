@@ -9,6 +9,16 @@
   const OLD_MASTER_NAMES = ['全部歌曲 · MusicNotion'];
   const MASTER_CAP = 10000;
   const REMOVE_CONFIRM_OVER = 5;   // more deletions than this in one sync → ask first
+  // Shared Wiki/lyrics limits. The first two levels are for recovery.
+  const METADATA_RATES = [
+    { limit: 2, gap: 400 }, { limit: 3, gap: 200 },
+    { limit: 4, gap: 100 }, { limit: 5, gap: 85 },
+    { limit: 6, gap: 70 }, { limit: 7, gap: 60 }, { limit: 8, gap: 50 },
+  ];
+  const METADATA_STABLE_REQUESTS = 40;
+  const METADATA_TIMEOUT = 15000;
+  const PLAYBACK_LOOKAHEAD = 12;
+  const VISIBLE_TRACK_LIMIT = 40;
   const pending = new Map();
   let seq = 0;
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -42,16 +52,23 @@
   const rpc = api.rpc;
 
   // ================================================================ NetEase web API (uses the client's login cookie)
-  async function post(path, data) {
+  async function post(path, data, signal) {
     const r = await fetch('https://music.163.com' + path, {
-      method: 'POST', credentials: 'include',
+      method: 'POST', credentials: 'include', signal,
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: Object.entries(data || {}).map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&'),
     });
     const t = await r.text();
     let j;
-    try { j = JSON.parse(t); } catch (e) { throw new Error(`接口返回异常（${r.status}）`); }
-    if (j.code !== 200) throw new Error(`接口错误 ${j.code}${j.message ? '：' + j.message : j.msg ? '：' + j.msg : ''}`);
+    try { j = JSON.parse(t); } catch (e) { /* HTTP errors can return an empty body */ }
+    if (!r.ok || !j || j.code !== 200) {
+      const detail = j && (j.message || j.msg);
+      const error = new Error(`接口错误 ${j?.code || r.status}${detail ? '：' + detail : ''}`);
+      error.status = r.status;
+      error.apiCode = Number(j?.code);
+      error.retryAfter = r.headers.get('Retry-After');
+      throw error;
+    }
     return j;
   }
 
@@ -234,6 +251,30 @@
       if (PSEUDO[pid]) { PSEUDO[pid].set(trackIds, trackIds === Filter.orig[pid]); return; }
       NCM.store().dispatch({ type: 'page:playlist/setItem', payload: { id: String(pid), trackIds } });
     },
+    playback() {
+      const state = NCM.store()?.getState();
+      const raw = String(state?.playing?.resourceTrackId || '');
+      const current = /^\d+$/.test(raw) ? raw : '';
+      const queue = state?.playingList?.curPlayingList;
+      if (!current || !Array.isArray(queue)) return { current, next: [] };
+      const songId = (track) => {
+        const id = track?.track?.id ?? track?.trackId ?? track?.song?.id ?? track?.resourceTrackId ?? track?.resourceId ?? track?.id ?? track;
+        return /^\d+$/.test(String(id)) ? String(id) : '';
+      };
+      const index = queue.findIndex((track) => songId(track) === current);
+      if (index < 0) return { current, next: [] };
+      const entry = queue[index];
+      const source = (item) => item?.fromInfo?.originalResourceType === 'playlist'
+        ? String(item.fromInfo.sourceData?.id || '') : '';
+      const playlistId = source(entry);
+      const random = state.playing.playingMode === 'playRandom' && queue.every((item) => Number.isFinite(item?.randomOrder));
+      const ordered = random ? queue.slice().sort((a, b) => a.randomOrder - b.randomOrder) : queue;
+      const start = random ? ordered.indexOf(entry) : index;
+      const next = ordered.slice(start + 1, start + 1 + PLAYBACK_LOOKAHEAD).map(songId).filter(Boolean);
+      const listening = playlistId && playlistId !== String(Sync.masterId)
+        ? ordered.filter((item) => source(item) === playlistId).slice(0, 2000).map(songId) : [];
+      return { current, next, listening };
+    },
     // virtualised lists number their rows (data-index); short plain lists (an artist's 热门歌曲) just put them in .tbody
     rows() { return [...new Set(document.querySelectorAll('div.tr[data-index], .tbody div.tr'))]; },
     songIdOfRow(row) {
@@ -274,10 +315,129 @@
   };
   api.NCM = NCM;
 
+  // Share the request budget between library fill, visible rows and play history.
+  const MetadataRequests = {
+    pending: [], byKey: new Map(), running: 0, startAfter: 0, timer: null,
+    channel: new MessageChannel(), wakePending: false,
+    level: 2, successes: 0, failures: 0, cooldown: 0,
+    get rate() { return METADATA_RATES[this.level]; },
+
+    recordSuccess() {
+      if (Date.now() < this.cooldown) return;
+      this.failures = 0;
+      if (++this.successes >= METADATA_STABLE_REQUESTS) {
+        this.successes = 0;
+        this.level = Math.min(this.level + 1, METADATA_RATES.length - 1);
+      }
+    },
+
+    recordFailure(error) {
+      this.successes = 0;
+      const limited = error.status === 429 || error.apiCode === 429;
+      if (!limited && [404, 410].some(code => error.status === code || error.apiCode === code)) {
+        this.failures = 0;
+        return false;
+      }
+      if (!limited && ++this.failures < 3) return false;
+      this.failures = 0;
+      this.level = 0;
+      const now = Date.now();
+      const header = error.retryAfter;
+      const delay = /^\d+$/.test(header || '') ? Number(header) * 1000 : Date.parse(header) - now;
+      this.cooldown = Math.max(this.cooldown, now + Math.max(delay || 0, 3000));
+      this.startAfter = Math.max(this.startAfter, this.cooldown);
+      return limited;
+    },
+
+    request(kind, id, priority, load) {
+      if (dead) return Promise.reject(new Error('面板已停止'));
+      const key = `${kind}:${id}`;
+      const existing = MetadataRequests.byKey.get(key);
+      if (existing) {
+        existing.priority = Math.max(existing.priority, priority);
+        return existing.promise;
+      }
+      const job = { key, id: String(id), priority, load, retries: 0 };
+      job.promise = new Promise((resolve, reject) => { job.resolve = resolve; job.reject = reject; });
+      MetadataRequests.byKey.set(key, job);
+      MetadataRequests.pending.push(job);
+      MetadataRequests.wake();
+      return job.promise;
+    },
+
+    wake() {
+      const q = MetadataRequests;
+      if (dead || q.wakePending || q.timer !== null || q.running >= q.rate.limit || !q.pending.length) return;
+      q.wakePending = true;
+      q.channel.port2.postMessage(null);
+    },
+
+    pump() {
+      const q = MetadataRequests;
+      if (dead || q.timer !== null || q.running >= q.rate.limit || !q.pending.length) return;
+      const wait = q.startAfter - Date.now();
+      if (wait > 0) {
+        // Resume from a message task so Chromium does not chain timers in a hidden window.
+        q.timer = setTimeout(() => { q.timer = null; q.wake(); }, wait);
+        return;
+      }
+      const current = String(NCM.store()?.getState()?.playing?.resourceTrackId || '');
+      const rank = (job) => job.id === current ? Infinity : job.priority;
+      const index = q.pending.reduce((best, job, i) => rank(job) > rank(q.pending[best]) ? i : best, 0);
+      const [job] = q.pending.splice(index, 1);
+      q.running++;
+      q.startAfter = Date.now() + q.rate.gap;
+      q.execute(job);
+      q.wake();
+    },
+
+    async execute(job) {
+      const q = MetadataRequests;
+      job.controller = new AbortController();
+      const timeout = setTimeout(() => job.controller.abort(), METADATA_TIMEOUT);
+      let retry = false;
+      try {
+        const result = await job.load(job.controller.signal);
+        q.recordSuccess();
+        job.resolve(result);
+      } catch (e) {
+        retry = !dead && q.recordFailure(e) && job.retries++ === 0;
+        if (retry) q.pending.unshift(job);
+        else job.reject(e);
+      } finally {
+        clearTimeout(timeout);
+        job.controller = null;
+        if (!retry) q.byKey.delete(job.key);
+        q.running--;
+        q.wake();
+      }
+    },
+
+    stop() {
+      const q = MetadataRequests;
+      clearTimeout(q.timer);
+      q.timer = null;
+      q.channel.port1.close();
+      q.channel.port2.close();
+      for (const job of q.pending.splice(0)) {
+        q.byKey.delete(job.key);
+        job.reject(new Error('面板已停止'));
+      }
+      for (const job of q.byKey.values()) job.controller?.abort();
+    },
+  };
+  MetadataRequests.channel.port1.onmessage = () => {
+    MetadataRequests.wakePending = false;
+    MetadataRequests.pump();
+  };
+
   // ================================================================ sync engine
   const Sync = {
+    get metadataRate() { return { ...MetadataRequests.rate }; },
     uid: null, masterId: null, running: false, stage: '', detail: '', lastAt: null, error: null,
-    wiki: { running: false, done: 0, left: null },
+    firstSyncPending: true,
+    metadata: { running: false, error: null },
+    wiki: { running: false, done: 0, left: null, error: null },
     memory: { running: false, left: null },
 
     setStage(stage, detail = '') { Sync.stage = stage; Sync.detail = detail; UI.updateStatus(); },
@@ -288,9 +448,10 @@
         Sync.lastAt = await rpc('get_meta', { key: 'last_sync' });
         Removal.pending = (await rpc('get_meta', { key: 'pending_removals' })) || [];
       } catch (e) { /* bridge offline */ }
+      Sync.firstSyncPending = !Sync.lastAt;
       UI.updateStatus();
       const stale = !Sync.lastAt || Date.now() / 1000 - Sync.lastAt > 20 * 60;
-      timers.push(setTimeout(() => (stale ? Sync.run() : (Sync.runWiki(), Sync.fillAlbumYears(), Sync.fillCovers())), 4000));
+      timers.push(setTimeout(() => (stale ? Sync.run() : Sync.runMetadata()), 4000));
       timers.push(setTimeout(() => Sync.runComments(), 8000));
       timers.push(setInterval(() => Sync.runComments(), 3600 * 1000));
       timers.push(setInterval(() => Sync.run(), 30 * 60 * 1000));
@@ -338,25 +499,61 @@
         }
         await rpc('prune_playlists', { keep: own.map((p) => String(p.id)) });
 
-        await Sync.fillDetails();
-        await Sync.fillCovers();
-        await Sync.fillAlbumYears();
         await Sync.syncMaster();
 
+        Sync.firstSyncPending = false;
         Sync.lastAt = Math.floor(Date.now() / 1000);
         await rpc('set_meta', { key: 'last_sync', value: Sync.lastAt });
         Sync.setStage('');
         meta.clear();
         Cols.decorate();
-        Sync.runWiki();
+        Sync.runMetadata();
       } catch (e) {
         Sync.error = e.message;
         Sync.setStage('');
         console.warn('[MusicNotion] sync failed', e);
       } finally {
+        Sync.firstSyncPending = false;
         Sync.running = false;
         UI.updateStatus();
       }
+    },
+
+    async runMetadata() {
+      if (dead || Sync.metadata.running) return;
+      Sync.metadata.running = true;
+      Sync.metadata.error = null;
+      UI.updateStatus();
+      Sync.runWiki();
+      Sync.runComments();
+      try {
+        for (const fill of [Sync.fillDetails, Sync.fillCovers, Sync.fillAlbumYears]) {
+          if (dead) return;
+          try { await fill(); } catch (e) {
+            Sync.metadata.error = e.message;
+            console.warn('[Music Atlas] metadata update paused', e);
+          }
+        }
+      } finally {
+        Sync.metadata.running = false;
+        if (!dead) {
+          meta.clear();
+          Cols.decorate();
+          UI.updateStatus();
+        }
+      }
+    },
+
+    metadataPreference() {
+      const { current, next, listening = [] } = NCM.playback();
+      const list = NCM.currentPlaylist();
+      const flow = NCM.flow();
+      const rows = flow ? NCM.rows().filter((row) => flow.contains(row)).slice(0, VISIBLE_TRACK_LIMIT) : [];
+      const visible = rows.map(NCM.songIdOfRow).filter(Boolean);
+      const listed = list ? list.visibleIds.slice(0, VISIBLE_TRACK_LIMIT) : [];
+      const urgent = [current, ...next, ...(visible.length ? visible : listed)];
+      const others = list && String(list.id) !== String(Sync.masterId) ? list.trackIds.slice(0, 2000) : [];
+      return [...new Set([...urgent, ...listening, ...others].filter(Boolean))].slice(0, 2000);
     },
 
     async syncOne(pid, extra = {}) {
@@ -408,7 +605,7 @@
     // opening a list whose last update was yesterday or earlier updates it quietly, without the 更新 button
     async autoUpdate() {
       const here = NCM.currentPlaylist();
-      if (!here || !(here.trackIds || []).length) return;
+      if (Sync.firstSyncPending || !here || !(here.trackIds || []).length) return;
       const tried = Sync._autoTried || (Sync._autoTried = new Set());
       if (tried.has(String(here.id))) return;
       tried.add(String(here.id));
@@ -438,17 +635,14 @@
     },
 
     async fillDetails() {
-      let total = 0, guard = 0;
-      while (guard++ < 60) {
+      for (let batch = 0; batch < 60 && !dead; batch++) {
         const ids = await rpc('songs_needing', { what: 'detail', limit: 400 });
-        if (!ids.length) break;
-        Sync.setStage('读取歌曲信息', `${total} 首`);
+        if (!ids.length || dead) break;
         const d = await post('/api/v3/song/detail', { c: JSON.stringify(ids.map((id) => ({ id }))) });
         const got = Sync.mapDetails(d.songs);
         const seen = new Set(got.map((s) => s.id));
         for (const id of ids) if (!seen.has(id)) got.push({ id, name: null, artists: [], album: {}, publish_time: null, duration_ms: null });
         await rpc('upsert_song_details', { songs: got });
-        total += got.length;
         await sleep(200);
       }
     },
@@ -471,7 +665,6 @@
           }
           await rpc('set_album_years', { items });
           done += items.length;
-          if (Sync.running) Sync.setStage('补全发行日期', `${done} 张专辑`);
         }
         if (done) { meta.clear(); Cols.decorate(); }
       } finally { Sync._albums = false; }
@@ -556,8 +749,9 @@
       UI.updateStatus();
     },
 
-    async fetchLyric(id) {
-      const j = await post('/api/song/lyric', { id, lv: -1, tv: -1, kv: -1 });
+    async fetchLyric(id, priority = 0) {
+      const j = await MetadataRequests.request('lyric', id, priority,
+        (signal) => post('/api/song/lyric', { id, lv: -1, tv: -1, kv: -1 }, signal));
       const clean = (txt) => (txt || '').split('\n').map((ln) => {
         ln = ln.trim();
         if (!ln) return '';
@@ -570,50 +764,50 @@
       return { id: String(id), text: lines.join('\n') };
     },
 
-    // Wiki facts (language, BPM, genre…) and lyrics, one song at a time, slowly, in the background.
+    // Read the missing fields in batches. The shared queue limits how often requests start.
     async runWiki() {
-      if (Sync.wiki.running) return;
+      if (Sync.wiki.running || Sync.firstSyncPending || dead) return;
       Sync.wiki.running = true;
+      Sync.wiki.error = null;
       try {
-        let failures = 0;
         while (!dead) {
-          const pl = NCM.currentPlaylist();
-          const prefer = pl ? pl.trackIds.slice(0, 2000) : [];
+          const prefer = Sync.metadataPreference();
+          const priorities = new Map(prefer.map((id, i) => [id, prefer.length - i]));
           const wids = await rpc('songs_needing', { what: 'wiki', limit: 10, prefer });
           const sids = wids.length < 10 ? await rpc('songs_needing', { what: 'similar', limit: 10 - wids.length, prefer }) : [];
-          const ids = [...new Set([...wids, ...sids])];
-          const lids = await rpc('songs_needing', { what: 'lyric', limit: 10, prefer });
-          if (!ids.length && !lids.length) break;
+          const wiki = new Set([...wids, ...sids]);
+          const lyric = new Set(await rpc('songs_needing', { what: 'lyric', limit: 10, prefer }));
+          if ((!wiki.size && !lyric.size) || dead) break;
+          const jobs = [];
+          for (const id of new Set([...wiki, ...lyric])) {
+            const priority = priorities.get(id) || 0;
+            if (wiki.has(id)) jobs.push({ id, wiki: true, result: Sync.fetchWiki(id, priority) });
+            if (lyric.has(id)) jobs.push({ id, wiki: false, result: Sync.fetchLyric(id, priority) });
+          }
+          const results = await Promise.allSettled(jobs.map((j) => j.result));
+          if (dead) break;
           const items = [], lyrics = [];
-          for (const id of [...new Set([...ids, ...lids])]) {
-            if (ids.includes(id)) {
-              try { items.push(await Sync.fetchWiki(id)); failures = 0; } catch (e) {
-                failures++;
-                items.push({ id });   // mark as tried so we don't loop on it
-                if (failures >= 5) throw e;
-              }
-              await sleep(500);
-            }
-            if (lids.includes(id)) {
-              try { lyrics.push(await Sync.fetchLyric(id)); failures = 0; } catch (e) {
-                failures++;
-                lyrics.push({ id, text: '' });
-                if (failures >= 5) throw e;
-              }
-              await sleep(400);
-            }
+          let failure;
+          for (const [i, result] of results.entries()) {
+            const job = jobs[i], out = job.wiki ? items : lyrics;
+            if (result.status === 'fulfilled') out.push(result.value);
+            else if ([404, 410].includes(result.reason.status) || [404, 410].includes(result.reason.apiCode)) {
+              out.push(job.wiki ? { id: job.id, similar: [] } : { id: job.id, text: '' });
+            } else if (!failure) failure = result.reason;
           }
           if (items.length) await rpc('set_wiki', { items });
           if (lyrics.length) await rpc('set_lyrics', { items: lyrics });
           Sync.wiki.done += items.length;
           for (const it of items) meta.delete(String(it.id));
           Cols.decorate();
+          if (failure) throw failure;
           const st = await rpc('stats');
           Sync.wiki.left = Math.max(0, st.library - st.with_wiki) + Math.max(0, st.library - st.with_lyrics) + Math.max(0, st.library - (st.with_similar || 0));
           UI.updateStatus();
         }
         Sync.wiki.left = 0;
       } catch (e) {
+        if (!dead) Sync.wiki.error = e.message;
         console.warn('[MusicNotion] wiki stopped', e);
       } finally {
         Sync.wiki.running = false;
@@ -627,7 +821,7 @@
     // you give them are kept by song id and show up again wherever the song appears.
     _tried: new Set(),
     async fillVisible(pairs) {
-      if (dead || Sync._vis) return;
+      if (dead || Sync.firstSyncPending || Sync._vis) return;
       const fresh = pairs.filter(([row, id]) => row.isConnected && !Sync._tried.has(id));
       if (!fresh.length) return;
       Sync._vis = true;
@@ -651,11 +845,9 @@
         for (const id of [...want.detail, ...want.comments]) meta.delete(id);
         if (details.length || want.comments.length) await Cols.decorateOnly();
         for (let i = 0; i < want.wiki.length && !dead; i += 4) {
-          const items = [];
-          for (const id of want.wiki.slice(i, i + 4)) {
-            try { items.push(await Sync.fetchWiki(id)); } catch (e) { items.push({ id }); }
-            await sleep(450);
-          }
+          const results = await Promise.allSettled(want.wiki.slice(i, i + 4).map((id) => Sync.fetchWiki(id, 2001)));
+          const items = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+          if (dead || !items.length) break;
           await rpc('set_wiki', { items });
           for (const it of items) meta.delete(String(it.id));
           await Cols.decorateOnly();
@@ -667,7 +859,7 @@
 
     // 评论数: the comment-info API answers ~200 songs per request, so the whole library takes a few seconds; refreshed about daily
     async runComments() {
-      if (Sync._comments || dead) return;
+      if (Sync._comments || Sync.firstSyncPending || dead) return;
       Sync._comments = true;
       try {
         const ids = await rpc('songs_needing', { what: 'comments', limit: 20000 });
@@ -688,23 +880,21 @@
     // 第一次听 / 播放次数 change as you listen: refresh songs that were just played, songs not listened to yet (daily)
     // and everything else (weekly). Same request as the wiki, so tags/BPM stay current too.
     async runMemory() {
-      if (Sync.memory.running || dead || Sync.wiki.running) return;
+      if (Sync.memory.running || dead || Sync.firstSyncPending || Sync.wiki.running) return;
       Sync.memory.running = true;
       try {
-        let failures = 0;
         while (!dead) {
-          const cur = NCM.currentPlaylist();
-          const ids = await rpc('songs_needing', { what: 'memory', limit: 10, prefer: cur ? cur.trackIds.slice(0, 2000) : [] });
-          if (!ids.length) break;
-          const items = [];
-          for (const id of ids) {
-            try { items.push(await Sync.fetchWiki(id)); failures = 0; }
-            catch (e) { failures++; if (failures >= 5) throw e; }
-            await sleep(600);
-          }
+          const prefer = Sync.metadataPreference();
+          const ids = await rpc('songs_needing', { what: 'memory', limit: 10, prefer });
+          if (!ids.length || dead) break;
+          const results = await Promise.allSettled(ids.map((id) => Sync.fetchWiki(id)));
+          if (dead) return;
+          const items = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
           if (items.length) await rpc('set_wiki', { items });
           for (const it of items) meta.delete(String(it.id));
           Cols.decorate();
+          const failure = results.find((r) => r.status === 'rejected');
+          if (failure) throw failure.reason;
           const st = await rpc('stats');
           Sync.memory.left = st.need_memory || 0;
           UI.updateStatus();
@@ -749,8 +939,9 @@
       }, 15000));
     },
 
-    async fetchWiki(id) {
-      const w = await post('/api/song/play/about/block/page', { songId: id });
+    async fetchWiki(id, priority = 0) {
+      const w = await MetadataRequests.request('wiki', id, priority,
+        (signal) => post('/api/song/play/about/block/page', { songId: id }, signal));
       const out = { id: String(id), genres: [], rectags: [], language: null, bpm: null, first_listen: null, play_count: null, similar: [] };
       for (const b of (w.data && w.data.blocks) || []) {
         if (b.code === 'SONG_PLAY_ABOUT_SONG_BASIC') {
@@ -5690,6 +5881,7 @@
     document.querySelectorAll('.thead.mn-pin, .thead.mn-pinned').forEach((n) => { n.classList.remove('mn-pin', 'mn-pinned'); n.style.transform = ''; n.style.background = ''; });
     document.querySelectorAll('[data-mn-cols]').forEach((n) => { delete n.dataset.mnCols; delete n.dataset.mnSig; });
     dead = true;
+    MetadataRequests.stop();
   };
 
   if (document.body) start();
