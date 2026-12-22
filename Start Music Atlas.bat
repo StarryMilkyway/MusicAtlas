@@ -7,7 +7,7 @@ if exist "%LNK%" (
   start "" "%LNK%"
   echo 已在后台重启 Music Atlas。
   timeout /t 4 /nobreak >nul
-  powershell -NoProfile -Command "Get-Content -Tail 5 -Encoding UTF8 'data\bridge.log'" 2>nul
+  powershell -NoProfile -Command "Get-Content -Tail 5 -Encoding UTF8 (Join-Path $env:APPDATA 'MusicAtlas\bridge.log')" 2>nul
   timeout /t 4 >nul
   exit /b 0
 )

@@ -179,6 +179,9 @@ MEMORY_DUE = ("(s.wiki_at IS NOT NULL AND (COALESCE(s.memory_at, s.wiki_at) = 0"
               " OR COALESCE(s.memory_at, s.wiki_at) < {now} - 604800))")
 
 
+FAV_SQL = "(SELECT f.at FROM song_fav_first f WHERE f.song_id=s.id)"
+
+
 LANG_SPLIT = re.compile(r"\s*[、/,，;；|]\s*")
 
 
@@ -298,6 +301,24 @@ class Store:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(songs)")}
         if "cooc_at" not in cols:
             self.conn.execute("ALTER TABLE songs ADD COLUMN cooc_at INTEGER")
+        # v1.0.1: a song can hold several notes, each with its own time; songs.note keeps them joined for search
+        self.conn.executescript("""
+            CREATE TABLE IF NOT EXISTS song_notes (id INTEGER PRIMARY KEY AUTOINCREMENT, song_id INTEGER NOT NULL,
+                                                   text TEXT NOT NULL, created_at INTEGER, updated_at INTEGER);
+            CREATE INDEX IF NOT EXISTS song_notes_song ON song_notes(song_id);
+        """)
+        # v1.0.3: the earliest time each song was ever seen in one of your own playlists (kept even if it is removed and added again)
+        self.conn.execute("CREATE TABLE IF NOT EXISTS song_fav_first (song_id INTEGER PRIMARY KEY, at INTEGER NOT NULL)")
+        if not self.conn.execute("SELECT 1 FROM meta WHERE key='fav_v1'").fetchone():
+            self.conn.execute("""INSERT OR REPLACE INTO song_fav_first(song_id, at)
+                SELECT ps.song_id, MIN(ps.added_at) FROM playlist_songs ps JOIN playlists p ON p.id=ps.playlist_id
+                WHERE p.own=1 AND COALESCE(p.is_master,0)=0 AND ps.added_at > 0 GROUP BY ps.song_id""")
+            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('fav_v1', '1')")
+        if not self.conn.execute("SELECT 1 FROM meta WHERE key='notes_v1'").fetchone():
+            # notes written before this have no recorded time
+            self.conn.execute("INSERT INTO song_notes(song_id, text, created_at, updated_at) "
+                              "SELECT id, note, NULL, NULL FROM songs WHERE note IS NOT NULL AND note != ''")
+            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('notes_v1', '1')")
         if "memory_at" not in cols:     # when 第一次听 / 播放次数 were last refreshed (0 = refresh soon)
             self.conn.execute("ALTER TABLE songs ADD COLUMN memory_at INTEGER")
         if "comment_count" not in cols:  # 评论数, refreshed about daily (one request covers ~200 songs)
@@ -404,6 +425,11 @@ class Store:
             self.conn.executemany(
                 "INSERT OR IGNORE INTO playlist_songs(playlist_id, song_id, position, added_at) VALUES(?,?,?,?)",
                 [(pid, int(sid), i, (at[i] if i < len(at) else None)) for i, sid in enumerate(song_ids)])
+            pr = self.conn.execute("SELECT own, COALESCE(is_master,0) FROM playlists WHERE id=?", (pid,)).fetchone()
+            if pid > 0 and pr and pr[0] and not pr[1]:
+                self.conn.executemany(
+                    "INSERT INTO song_fav_first(song_id, at) VALUES(?,?) ON CONFLICT(song_id) DO UPDATE SET at=MIN(at, excluded.at)",
+                    [(int(sid), int(at[i])) for i, sid in enumerate(song_ids) if i < len(at) and at[i]])
             # make sure every member has a songs row (details are filled in later)
             self.conn.executemany("INSERT OR IGNORE INTO songs(id, created_at, updated_at) VALUES(?,?,?)",
                                   [(int(sid), _now(), _now()) for sid in song_ids])
@@ -566,6 +592,8 @@ class Library(Store):
             missing = "s.similar_at IS NULL"
         elif what == "memory":
             missing = MEMORY_DUE.format(now=_now())
+        elif what == "played":   # only the songs just played (marked 0), between the daily full rounds
+            missing = "(s.wiki_at IS NOT NULL AND s.memory_at = 0)"
         elif what == "comments":
             missing = f"(s.comment_at IS NULL OR s.comment_at < {_now() - 20 * 3600})"
         else:
@@ -763,13 +791,13 @@ class Library(Store):
                         "bpm": None, "artists": [], "genres": [], "rectags": [], "first_listen": None, "play_count": None,
                         "comment_count": None, "edited": False} for i in ids}
         for r in self.conn.execute(f"""SELECT id, rating, note, year, language, bpm, artists, genres, rec_tags, first_listen,
-                                              play_count, comment_count, user_year, user_language, user_bpm, user_genres, {REL_SQL} AS rel, {LINK_SQL} AS links
+                                              play_count, comment_count, user_year, user_language, user_bpm, user_genres, {REL_SQL} AS rel, {LINK_SQL} AS links, {FAV_SQL} AS fav
                                        FROM songs s WHERE id IN ({qs})""", ids):
             m = out[str(r["id"])]
             sp = lambda v: v.split(" / ") if v else []
             m.update(rating=r["rating"], note=bool(r["note"]), year=r["year"], languages=sp(r["language"]),
                      bpm=r["bpm"], genres=sp(r["genres"]), rectags=sp(r["rec_tags"]), first_listen=r["first_listen"],
-                     play_count=r["play_count"], comment_count=r["comment_count"], links=r["links"], artists=sp(r["artists"]), release=r["rel"],
+                     play_count=r["play_count"], comment_count=r["comment_count"], links=r["links"], artists=sp(r["artists"]), release=r["rel"], fav=r["fav"],
                      edited=any(r[k] is not None for k in ("user_year", "user_language", "user_bpm", "user_genres")))
         for sid, names in self._artists_of(ids).items():
             out[sid]["artists"] = names
@@ -789,6 +817,8 @@ class Library(Store):
         song = dict(row) if row else {"id": sid}
         song["id"] = str(sid)
         song["artist_list"] = self._artists_of([sid]).get(str(sid), [])
+        song["notes"] = self.notes_of(sid)
+        song["fav"] = self.conn.execute(f"SELECT {FAV_SQL} FROM songs s WHERE s.id=?", (sid,)).fetchone()[0]
         song["release"] = self.conn.execute(f"SELECT {REL_SQL} FROM songs s WHERE s.id=?", (sid,)).fetchone()[0]
         song["genre_list"] = [r[0] for r in self.conn.execute("SELECT value FROM song_attrs WHERE song_id=? AND kind='genre'", (sid,))]
         song["rectag_list"] = [r[0] for r in self.conn.execute("SELECT value FROM song_attrs WHERE song_id=? AND kind='rectag'", (sid,))]
@@ -816,11 +846,48 @@ class Library(Store):
             self.conn.execute("UPDATE songs SET rating=?, updated_at=? WHERE id=?", (rating, _now(), int(song["id"])))
         return rating
 
-    def set_note(self, song, note):
+    def notes_of(self, song_id):
+        return [dict(r) for r in self.conn.execute(
+            "SELECT id, text, created_at, updated_at FROM song_notes WHERE song_id=? ORDER BY COALESCE(created_at, 0), id", (int(song_id),))]
+
+    def _join_notes(self, sid):
+        texts = [r[0] for r in self.conn.execute(
+            "SELECT text FROM song_notes WHERE song_id=? ORDER BY COALESCE(created_at, 0), id", (sid,))]
+        self.conn.execute("UPDATE songs SET note=?, updated_at=? WHERE id=?", ("\n\n".join(texts) or None, _now(), sid))
+
+    def add_note(self, song, text):
+        text = (text or "").strip()
+        if not text:
+            return None
         self.ensure_song(song)
+        sid, now = int(song["id"]), _now()
         with self.conn:
-            self.conn.execute("UPDATE songs SET note=?, updated_at=? WHERE id=?",
-                              ((note or "").strip() or None, _now(), int(song["id"])))
+            cur = self.conn.execute("INSERT INTO song_notes(song_id, text, created_at, updated_at) VALUES(?,?,?,?)", (sid, text, now, now))
+            self._join_notes(sid)
+        return {"id": cur.lastrowid, "text": text, "created_at": now, "updated_at": now}
+
+    def edit_note(self, note_id, text):
+        """Change one note; an emptied note is removed."""
+        row = self.conn.execute("SELECT song_id, text FROM song_notes WHERE id=?", (int(note_id),)).fetchone()
+        if not row:
+            return None
+        text, sid = (text or "").strip(), row[0]
+        with self.conn:
+            if not text:
+                self.conn.execute("DELETE FROM song_notes WHERE id=?", (int(note_id),))
+            elif text != row[1]:
+                self.conn.execute("UPDATE song_notes SET text=?, updated_at=? WHERE id=?", (text, _now(), int(note_id)))
+            self._join_notes(sid)
+        return self.notes_of(sid)
+
+    def set_note(self, song, note):
+        """Older single-note call: replaces the first note (or adds one)."""
+        self.ensure_song(song)
+        first = self.notes_of(song["id"])[:1]
+        if first:
+            self.edit_note(first[0]["id"], note)
+        else:
+            self.add_note(song, note)
         return True
 
     def search_songs(self, q, limit=20, exclude=None):
@@ -976,8 +1043,8 @@ class Library(Store):
             sql, args = f"EXISTS (SELECT 1 FROM playlist_songs x WHERE x.song_id=s.id AND x.playlist_id IN ({qs}))", [int(v) for v in vals]
         elif f == "album":
             sql, args = f"s.album IN ({qs})", list(vals)
-        elif f in ("first_listen", "year"):
-            col = "s.first_listen" if f == "first_listen" else f"({REL_SQL})"
+        elif f in ("first_listen", "year", "fav"):
+            col = "s.first_listen" if f == "first_listen" else self._fav_expr(getattr(self, "_ctx_pid", None)) if f == "fav" else f"({REL_SQL})"
             lo = vals[0] if len(vals) > 0 else None
             hi = vals[1] if len(vals) > 1 else None
             parts, args = [f"{col} IS NOT NULL"], []
@@ -1056,6 +1123,15 @@ class Library(Store):
             return None, []
         return (f"NOT {sql}" if neg else sql), args
 
+    def _fav_expr(self, playlist_id=None):
+        """收藏时间: in one of your own playlists, when the song was added to it (我喜欢: when it was liked);
+        anywhere else, the earliest time it was ever saved to any of your playlists."""
+        if playlist_id and str(playlist_id).lstrip("-").isdigit() and int(playlist_id) > 0:
+            p = self.conn.execute("SELECT own, is_master FROM playlists WHERE id=?", (int(playlist_id),)).fetchone()
+            if p and p[0] and not p[1]:
+                return f"(SELECT x.added_at FROM playlist_songs x WHERE x.playlist_id={int(playlist_id)} AND x.song_id=s.id)"
+        return FAV_SQL
+
     SORTS = {"year": REL_SQL, "bpm": "s.bpm", "rating": "s.rating", "name": "s.name", "artist": "s.artists",
              "language": "s.language", "genre": "s.genres", "rectag": "s.rec_tags",
              "tags": "(SELECT MIN(t.name) FROM song_tags st JOIN tags t ON t.id=st.tag_id WHERE st.song_id=s.id)",
@@ -1095,6 +1171,7 @@ class Library(Store):
     def filter_ids(self, playlist_id=None, conditions=None, sort=None, match="all", search=None):
         """Ids of matching songs. With a playlist, keeps that playlist's order unless sorted.
         match="all": every condition must hold; "any": at least one."""
+        self._ctx_pid = playlist_id
         where, args = [], []
         for c in conditions or []:
             sql, a = self._cond_full(c)
@@ -1107,7 +1184,10 @@ class Library(Store):
             join = "JOIN playlist_songs ps ON ps.song_id = s.id AND ps.playlist_id = ?"
             args = [int(playlist_id)] + args
             order = "ps.position"
-        if sort and sort.get("field") in self.SORTS and (playlist_id or sort["field"] != "added"):
+        if sort and sort.get("field") == "fav":
+            col = self._fav_expr(playlist_id)
+            order = f"({col} IS NULL), {col} {'DESC' if sort.get('dir') == 'desc' else 'ASC'}, " + order
+        elif sort and sort.get("field") in self.SORTS and (playlist_id or sort["field"] != "added"):
             col = self.SORTS[sort["field"]]
             d = "DESC" if sort.get("dir") == "desc" else "ASC"
             order = f"({col} IS NULL), {col} {d}, " + order
@@ -1495,6 +1575,10 @@ class Library(Library):  # noqa: F811  (extends the class above)
             rows = [r[0] for r in self.conn.execute(f"SELECT {LINK_SQL} FROM songs s {scope}", args)]
         elif field == "first_listen":
             rows = [_year(r[0]) for r in self.conn.execute(f"SELECT s.first_listen FROM songs s {scope} WHERE s.first_listen IS NOT NULL", args)]
+        elif field == "fav":
+            col = self._fav_expr(playlist_id)
+            rows = [_year(r[0]) for r in self.conn.execute(f"SELECT {col} FROM songs s {scope}", args) if r[0]]
+            field = "year"
         elif str(field).startswith("prop:"):
             pid = int(field.split(":", 1)[1])
             sc = scope.replace("s.id", "x.song_id")
@@ -1756,8 +1840,9 @@ class Library(Library):  # noqa: F811  (extends the class above)
             qs = ",".join("?" * len(ids))
             first_tag = {r[0]: r[1] for r in self.conn.execute(
                 f"SELECT st.song_id, MIN(t.name) FROM song_tags st JOIN tags t ON t.id=st.tag_id WHERE st.song_id IN ({qs}) GROUP BY st.song_id", ids)}
+            fav_col = self._fav_expr(o.get("fav_pid"))
             for r in self.conn.execute(f"""SELECT id, name, artists, language, year, rating, cover_url, play_count, first_listen, genres, {REL_SQL} AS rel_ms,
-                                                  bpm, comment_count, duration_ms
+                                                  bpm, comment_count, duration_ms, {fav_col} AS fav
                                            FROM songs s WHERE id IN ({qs})""", ids):
                 if not r["name"]:
                     continue   # no details yet: an unnamed dot helps nobody
@@ -1766,7 +1851,7 @@ class Library(Library):  # noqa: F811  (extends the class above)
                               "cover": r["cover_url"] or None, "plays": r["play_count"], "listen": _year(r["first_listen"]),
                               "genre": (r["genres"] or "").split(" / ")[0] or None, "tag": first_tag.get(r["id"]), "release": r["rel_ms"],
                               "listen_ms": r["first_listen"], "bpm": r["bpm"], "comments": r["comment_count"],
-                              "duration": (r["duration_ms"] or 0) // 1000 or None})
+                              "duration": (r["duration_ms"] or 0) // 1000 or None, "fav": r["fav"]})
             # number-type properties, for sizing the dots
             nprops = [p["id"] for p in self.list_props() if p["type"] == "number"] if hasattr(self, "list_props") else []
             if nprops and nodes:
@@ -1802,7 +1887,9 @@ class Library(Library):  # noqa: F811  (extends the class above)
             for kind, sid, name in rows:
                 if cnt[(kind, name)] >= 2:
                     out_edges.append([str(sid), f"{kind}:{name}", "attr:" + kind, 1.0, None])
-        return {"nodes": nodes, "edges": out_edges, "counts": counts}
+        fp = o.get("fav_pid")
+        liked = fp and str(fp).isdigit() and self.conn.execute("SELECT 1 FROM playlists WHERE id=? AND special=5", (int(fp),)).fetchone()
+        return {"nodes": nodes, "edges": out_edges, "counts": counts, "fav_label": "喜欢时间" if liked else "收藏时间"}
 
     def export_props(self):
         props = self.list_props()
@@ -2025,6 +2112,8 @@ RPC = {
     "playlists_for_song": lambda lib, p: lib.playlists_for_song(p["id"]),
     "set_rating": lambda lib, p: lib.set_rating(p["song"], p.get("rating")),
     "set_note": lambda lib, p: lib.set_note(p["song"], p.get("note")),
+    "add_note": lambda lib, p: lib.add_note(p["song"], p.get("text")),
+    "edit_note": lambda lib, p: lib.edit_note(p["id"], p.get("text")),
     "search_songs": lambda lib, p: lib.search_songs(p.get("q"), p.get("limit", 20), p.get("exclude")),
     "list_tags": lambda lib, p: lib.list_tags(),
     "add_tag": lambda lib, p: lib.add_tag(p["song"], p["name"], p.get("color"), p.get("kind")),
