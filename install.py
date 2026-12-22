@@ -55,20 +55,20 @@ def fmt_time(t):
 # ---------------------------------------------------------------- state shared with the page
 
 STEPS = [
-    ("check", "检查环境", "看看 Python 和网易云客户端在不在。这一步不用你做什么。"),
-    ("find", "查找已有数据", "在常用位置找以前的评分、备注和属性。找到不止一份时，会请你选一份。"),
-    ("stop", "停止旧版", "如果 Music Atlas 已经在后台运行，先把它停下，免得新旧两个版本同时读写数据。"),
-    ("files", "安装程序文件", "把程序放到固定的文件夹里。安装包本身之后可以删掉。"),
-    ("data", "整理数据", "把你选的那份数据复制到固定的数据文件夹，复制完逐项核对。原来的文件不会被删除。"),
-    ("auto", "设置后台运行", "让 Music Atlas 在后台运行，开机登录后自动启动，不会出现窗口。"),
-    ("connect", "连接网易云", "网易云需要带着调试端口重新打开一次，如果它正开着，会自己关掉再打开。"),
+    ("check", "检查环境"),
+    ("find", "查找已有数据"),
+    ("stop", "停止旧版"),
+    ("files", "复制程序文件"),
+    ("data", "复制数据"),
+    ("auto", "设置开机启动"),
+    ("connect", "连接网易云"),
 ]
 
 
 class State:
     def __init__(self):
         self.lock = threading.Lock()
-        self.steps = [{"id": i, "title": t, "desc": d, "status": "wait", "detail": ""} for i, t, d in STEPS]
+        self.steps = [{"id": i, "title": t, "status": "wait", "detail": ""} for i, t in STEPS]
         self.phase = "welcome"   # welcome → running → choose → running → done | failed
         self.update = os.path.exists(PLIST) if IS_MAC else os.path.exists(STARTUP_LNK) if IS_WIN else False
         self.candidates = []
@@ -205,7 +205,7 @@ def find_candidates():
     for folder, why in places:
         add(folder, why)
     if not out:
-        S.step("find", detail="常用位置没找到，正在往下多找几层……")
+        S.step("find", detail="正在更多文件夹里查找")
         for folder in scan_common_places():
             add(folder, "在这里找到的旧版 Music Atlas")
     out.sort(key=lambda c: -c["mtime"])
@@ -274,20 +274,20 @@ def step_check():
         raise Failure("check", f"Python 版本是 {v.major}.{v.minor}，需要 3.8 或更新。请到 python.org 下载新版再试。")
     ncm = ncm_installed()
     if ncm:
-        S.step("check", "ok", f"Python {v.major}.{v.minor} · 网易云：{short(ncm)}")
+        S.step("check", "ok", f"Python {v.major}.{v.minor}，{short(ncm)}")
     else:
-        S.step("check", "warn", f"Python {v.major}.{v.minor} · 没找到网易云客户端。可以先装完，装好网易云后打开它就能用。")
+        S.step("check", "warn", f"Python {v.major}.{v.minor}，没找到网易云客户端。可以继续安装，之后再装网易云。")
     return ncm
 
 
 def step_find():
-    S.step("find", "run", "正在找……")
+    S.step("find", "run", "正在查找")
     cands = find_candidates()
     with S.lock:
         S.candidates = cands
     if not cands:
         S.choice = "new"
-        S.step("find", "ok", "没有找到以前的数据，会新建一份。")
+        S.step("find", "ok", "没有旧数据")
         return
     # updating: the data in use now is also the latest, so there is nothing to ask
     if cands[0]["current"] and len(cands) > 1:
@@ -296,9 +296,9 @@ def step_find():
     if len(cands) == 1:
         S.choice = cands[0]["path"]
         c = cands[0]
-        S.step("find", "ok", f"找到一份：{c['short']}（{c['songs']} 首歌，{c['notes']} 条备注，最后改动 {c['when']}），就用它。")
+        S.step("find", "ok", f"{c['short']}，{c['songs']} 首歌，{c['notes']} 条备注，{c['when']} 改动")
         return
-    S.step("find", "ask", f"找到 {len(cands)} 份数据，请选一份。")
+    S.step("find", "ask", f"找到 {len(cands)} 份")
     with S.lock:
         S.phase = "choose"
     S.choice_event.clear()
@@ -306,11 +306,11 @@ def step_find():
     with S.lock:
         S.phase = "running"
     if S.choice == "new":
-        S.step("find", "ok", "选择了从头开始。")
+        S.step("find", "ok", "从头开始")
     else:
         c = next((c for c in S.candidates if c["path"] == S.choice), None)
         label = c["short"] if c else short(S.choice)
-        S.step("find", "ok", f"使用：{label}" + (f"（{c['songs']} 首歌，{c['notes']} 条备注）" if c else ""))
+        S.step("find", "ok", label + (f"，{c['songs']} 首歌，{c['notes']} 条备注" if c else ""))
 
 
 def step_stop():
@@ -328,7 +328,7 @@ def step_stop():
         except OSError:
             pass
     time.sleep(1.2 if n else 0.2)
-    S.step("stop", "ok", f"已停止 {n} 个正在运行的旧版。" if n else "没有正在运行的旧版。")
+    S.step("stop", "ok", "已停止" if n else "没有在运行")
 
 
 def step_files():
@@ -336,7 +336,7 @@ def step_files():
     if os.path.exists(INSTALL_DIR) and not os.path.isdir(INSTALL_DIR):
         raise Failure("files", f"{short(INSTALL_DIR)} 已经是一个文件，装不进去。把它改个名字再试。")
     if os.path.abspath(HERE) == os.path.abspath(INSTALL_DIR):
-        S.step("files", "ok", f"程序已经在 {short(INSTALL_DIR)}，不用复制。")
+        S.step("files", "ok", f"已经在 {short(INSTALL_DIR)}")
         return
     os.makedirs(INSTALL_DIR, exist_ok=True)
     n = 0
@@ -354,7 +354,7 @@ def step_files():
     for d in ("docs",):
         if os.path.isdir(os.path.join(HERE, d)):
             shutil.copytree(os.path.join(HERE, d), os.path.join(INSTALL_DIR, d), dirs_exist_ok=True)
-    S.step("files", "ok", f"已放好 {n} 个文件：{short(INSTALL_DIR)}")
+    S.step("files", "ok", short(INSTALL_DIR))
 
 
 def step_data():
@@ -367,24 +367,24 @@ def step_data():
             for ext in ("", "-wal", "-shm"):
                 if os.path.exists(dst + ext):
                     os.replace(dst + ext, f"{dst}.replaced-{stamp}{ext}")
-            S.step("data", "ok", f"原来的数据库改名为 music.db.replaced-{stamp} 留着，会新建一份。")
+            S.step("data", "ok", f"新建。原来的数据库改名为 music.db.replaced-{stamp}")
         else:
-            S.step("data", "ok", "会在第一次连上网易云时读入你的歌单。")
+            S.step("data", "ok", "新建，连接网易云后读入歌单")
         ma.start_fresh(dst)   # remembered as a choice, so older data is not brought in at the next start
         return
     src_dir = S.choice
     if os.path.abspath(src_dir) == os.path.abspath(DATA_DIR):
-        S.step("data", "ok", f"数据已经在 {short(DATA_DIR)}，不用搬。")
+        S.step("data", "ok", f"已经在 {short(DATA_DIR)}")
         return
-    S.step("data", detail=f"正在复制 {short(src_dir)} → {short(DATA_DIR)}……")
+    S.step("data", detail=f"正在从 {short(src_dir)} 复制")
     try:
         info = ma.copy_database(os.path.join(src_dir, "music.db"), dst)
     except Exception as e:
         raise Failure("data", f"复制数据时出错：{e}。原来的数据没有动。")
-    S.step("data", detail="正在复制表格备份和每日快照……")
+    S.step("data", detail="正在复制备份文件")
     ma.copy_extras(src_dir, DATA_DIR)
     ma.leave_note(src_dir, DATA_DIR)
-    S.step("data", "ok", f"已复制并核对：{info['songs']} 首歌、{info['notes']} 条备注、{info['rated']} 个评分。旧文件保留在原处。")
+    S.step("data", "ok", f"{info['songs']} 首歌，{info['notes']} 条备注，{info['rated']} 个评分。旧文件还在 {short(src_dir)}")
 
 
 def step_auto():
@@ -418,7 +418,7 @@ def step_auto():
         os.startfile(STARTUP_LNK)
     else:
         raise Failure("auto", "这个系统不支持后台运行。")
-    S.step("auto", "ok", "已设置，开机登录后会自动启动。")
+    S.step("auto", "ok", "登录后自动在后台运行")
 
 
 def live_panel_version():
@@ -437,42 +437,42 @@ def live_panel_version():
 def step_connect(ncm):
     S.step("connect", "run")
     if not ncm:
-        S.step("connect", "warn", "没装网易云，先跳过。装好网易云后打开它，Music Atlas 会自己接上。")
+        S.step("connect", "warn", "没有安装网易云。装好后打开它，会自动连接。")
         return
     want = ma.panel_version(ma.read_panel())
     if not ma.ncm_running():
-        S.step("connect", detail="正在打开网易云……")
+        S.step("connect", detail="正在打开网易云")
         try:
             ma.launch_with_port(PORT)
         except BaseException as e:
             S.log(f"打开网易云出错：{e}")
     else:
-        S.step("connect", detail="网易云会自己关掉再打开一次，稍等。" +
-               ("第一次可能会弹出「想要控制网易云音乐」，点「好」。" if IS_MAC else ""))
+        S.step("connect", detail="正在重启网易云。" +
+               ("如果弹出「想要控制网易云音乐」，点「好」。" if IS_MAC else ""))
     limit = 90
     while True:
         t0 = time.time()
         while time.time() - t0 < limit:
             v = live_panel_version()
             if v == want:
-                S.step("connect", "ok", f"已经接上了（面板 v{v}）。")
+                S.step("connect", "ok", "已连接")
                 return
             if v is None:
-                S.step("connect", detail=f"等网易云打开……（{int(time.time() - t0)} 秒）")
+                S.step("connect", detail=f"等待网易云打开，{int(time.time() - t0)} 秒")
             else:
-                S.step("connect", detail=f"网易云已打开，正在放入界面……（{int(time.time() - t0)} 秒）")
+                S.step("connect", detail=f"正在加载界面，{int(time.time() - t0)} 秒")
             time.sleep(1)
         with S.lock:
             S.ask = {"kind": "connect_timeout"}
-        S.step("connect", "ask", "等了一阵还没接上。")
+        S.step("connect", "ask", "还没有连接上")
         S.answer_event.clear()
         S.answer_event.wait()
         with S.lock:
             S.ask = None
         if S.answer == "skip":
-            S.step("connect", "warn", "先跳过了。之后完全退出网易云再打开，Music Atlas 会自己接上。")
+            S.step("connect", "warn", "已跳过。退出网易云再重新打开，会自动连接。")
             return
-        S.step("connect", "run", "再等一会儿……")
+        S.step("connect", "run", "继续等待")
         limit = 60
 
 
@@ -612,62 +612,67 @@ PAGE = r"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>安装 Music Atlas</title>
 <style>
-:root{--bg:#f6f5f2;--card:#fff;--ink:#1d1d1f;--mute:#6e6e73;--line:#e6e4df;--acc:#c0392b;--ok:#2e9e5b;--warn:#c98a12;--err:#c0392b;--soft:#f1efea}
-@media (prefers-color-scheme:dark){:root{--bg:#141416;--card:#1e1e21;--ink:#ececee;--mute:#9a9aa0;--line:#2e2e33;--soft:#26262a;--acc:#ff6b5b}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-.wrap{max-width:640px;margin:48px auto;padding:0 20px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px 30px}
-h1{font-size:22px;margin:0 0 4px;font-weight:650}.sub{color:var(--mute);margin:0 0 22px}
-.bar{height:6px;background:var(--soft);border-radius:3px;overflow:hidden;margin:0 0 22px}.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .4s}
-ol{list-style:none;margin:0;padding:0}li{display:flex;gap:14px;padding:12px 0;border-top:1px solid var(--line)}li:first-child{border-top:0}
-.ic{flex:0 0 22px;height:22px;border-radius:50%;border:1.5px solid var(--line);display:grid;place-items:center;font-size:12px;margin-top:2px;color:#fff}
-.run .ic{border-color:var(--acc);border-top-color:transparent;animation:sp 1s linear infinite}.ok .ic{background:var(--ok);border-color:var(--ok)}
-.warn .ic{background:var(--warn);border-color:var(--warn)}.err .ic{background:var(--err);border-color:var(--err)}.ask .ic{border-color:var(--acc);color:var(--acc)}
-@keyframes sp{to{transform:rotate(360deg)}}
-.t{font-weight:600}.wait .t{color:var(--mute)}.d{color:var(--mute);font-size:13px}.x{font-size:13px;margin-top:2px}.err .x{color:var(--err)}.warn .x{color:var(--warn)}
-.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:14px;margin:0 0 22px}.kv b{font-weight:500;color:var(--mute)}code{font:13px ui-monospace,Menlo,Consolas,monospace;background:var(--soft);padding:1px 6px;border-radius:5px;word-break:break-all}
-button{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:9px;padding:8px 16px;cursor:pointer}button.p{background:var(--acc);border-color:var(--acc);color:#fff}button:disabled{opacity:.5;cursor:default}
-.row{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
-.cand{display:block;border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:8px 0;cursor:pointer}.cand:hover{border-color:var(--mute)}.cand input{margin-right:8px}
-.cand .m{color:var(--mute);font-size:13px;margin-left:24px}.box{background:var(--soft);border-radius:10px;padding:14px 16px;margin:14px 0 0;font-size:14px}
-.note{color:var(--mute);font-size:13px;margin-top:16px}.hide{display:none}
-</style></head><body><div class="wrap"><div class="card" id="app">加载中…</div></div>
+:root{color-scheme:light dark;--bg:#fff;--ink:#1a1a1a;--mute:#737373;--line:#e3e3e3;--red:#d8322b;--btn:#efefef}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--ink:#eaeaea;--mute:#989898;--line:#38383a;--red:#ec4b43;--btn:#343436}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,"PingFang SC","Segoe UI","Microsoft YaHei",sans-serif}
+#app{max-width:560px;margin:0 auto;padding:64px 24px}
+h1{font-size:22px;line-height:1.3;font-weight:600;margin:0 0 8px}
+p{margin:0 0 12px}
+.m{color:var(--mute)}
+dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 16px;margin:20px 0}dt{color:var(--mute)}dd{margin:0;overflow-wrap:anywhere}
+ol{list-style:none;margin:24px 0 0;padding:0}
+li{display:grid;grid-template-columns:20px minmax(0,1fr);padding:5px 0}
+.wait{color:var(--mute)}
+.x{color:var(--mute);font-size:13px;overflow-wrap:anywhere}
+.run .t{font-weight:600}.err .i,.err .x{color:var(--red)}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px}
+li .row{margin:12px 0 8px}
+button{font:inherit;border:0;border-radius:6px;padding:6px 16px;background:var(--btn);color:var(--ink);cursor:pointer}
+button.p{background:var(--red);color:#fff}
+button:hover{filter:brightness(.95)}button:focus-visible,input:focus-visible{outline:2px solid var(--red);outline-offset:2px}
+label{display:grid;grid-template-columns:24px minmax(0,1fr);padding:9px 0;border-bottom:1px solid var(--line);cursor:pointer;overflow-wrap:anywhere}
+input{margin:4px 0 0;width:15px;height:15px;accent-color:var(--red)}
+.q{margin-top:8px}.q ul{margin:0;padding-left:18px}.q ul li{display:list-item;padding:1px 0}
+#pmsg:empty{display:none}
+</style></head><body><main id="app"></main>
 <script>
-let st=null, picked=null, busy=false;
+let st=null, picked=null, busy=false, closed=false;
 const $=(s)=>document.querySelector(s), esc=(s)=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const post=(p,b)=>fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(r=>r.json());
-const ICON={ok:'✓',warn:'!',err:'✕',ask:'?',run:'',wait:''};
-function steps(){ return '<ol>'+st.steps.map(s=>`<li class="${s.status}"><span class="ic">${ICON[s.status]}</span><div><div class="t">${esc(s.title)}</div><div class="d">${esc(s.desc)}</div>${s.detail?`<div class="x">${esc(s.detail)}</div>`:''}${s.id==='find'&&st.phase==='choose'?choose():''}${s.id==='connect'&&st.ask?timeout():''}</div></li>`).join('')+'</ol>'; }
+const MARK={ok:'✓',warn:'!',err:'✕',ask:'›',run:'›',wait:''};
+function steps(){
+  return '<ol>'+st.steps.map(s=>`<li class="${s.status}"><span class="i">${MARK[s.status]}</span><div><div class="t">${esc(s.title)}</div>${s.detail?`<div class="x">${esc(s.detail)}</div>`:''}${s.id==='find'&&st.phase==='choose'?choose():''}${s.id==='connect'&&st.ask?timeout():''}</div></li>`).join('')+'</ol>';
+}
 function choose(){
   if(!picked){ const c=st.candidates[0]; picked=c?c.path:'new'; }
-  return `<div class="box"><div>下面每一份都是你以前用 Music Atlas 留下的数据。一般选<b>最近改动过</b>的那份（已经默认选好）。没选中的不会被删除，之后也还在原处。</div>`+
-   st.candidates.map(c=>`<label class="cand"><input type="radio" name="c" value="${esc(c.path)}" ${picked===c.path?'checked':''}>${esc(c.short)}<div class="m">${esc(c.why)} · ${c.songs} 首歌 · ${c.notes} 条备注 · ${c.rated} 个评分 · 最后改动 ${esc(c.when)}</div></label>`).join('')+
-   `<label class="cand"><input type="radio" name="c" value="new" ${picked==='new'?'checked':''}>都不要，从头开始<div class="m">会新建一个空的数据库，上面这些旧数据都还留在原处。</div></label>`+
-   `<div class="row"><button class="p" data-a="use">用这一份</button><button data-a="pick">在别处找…</button></div><div class="note" id="pmsg"></div></div>`;
+  const opt=(v,t,m)=>`<label><input type="radio" name="c" value="${esc(v)}" ${picked===v?'checked':''}><span>${esc(t)}<br><span class="x">${esc(m)}</span></span></label>`;
+  return `<div class="q">`+
+    st.candidates.map(c=>opt(c.path,c.short,`${c.songs} 首歌，${c.notes} 条备注，${c.rated} 个评分，${c.when} 改动`)).join('')+
+    opt('new','从头开始','新建空的数据库')+
+    `<div class="row"><button class="p" data-a="use">使用选中的数据</button><button data-a="pick">选择其他文件夹…</button></div><div class="x" id="pmsg"></div><div class="x">没选的数据不会删除。</div></div>`;
 }
 function timeout(){
-  return `<div class="box">可以先检查这几件事：<br>
-  ${st.os==='mac'?'· 有没有弹出「“python3”想要控制“网易云音乐”」？点「好」。<br>':''}
-  · 网易云有没有登录？没登录的话先登录。<br>
-  · ${st.os==='mac'?'完全退出网易云（⌘Q）':'在右下角托盘图标上右键退出网易云'}，再打开一次。<br>
-  <div class="row"><button class="p" data-a="wait">再等等</button><button data-a="log">看运行日志</button><button data-a="skip">先跳过</button></div></div>`;
+  const mac=st.os==='mac';
+  return `<div class="q"><ul>${mac?'<li>如果弹出「“python3”想要控制“网易云音乐”」，点「好」。</li>':''}<li>确认网易云已经登录。</li><li>${mac?'按 ⌘Q 退出网易云':'右键托盘图标退出网易云'}，再重新打开。</li></ul>
+  <div class="row"><button class="p" data-a="wait">继续等待</button><button data-a="skip">跳过</button><button data-a="log">查看日志</button></div></div>`;
 }
 function render(){
-  const done=st.steps.filter(s=>['ok','warn'].includes(s.status)).length, pct=Math.round(done/st.steps.length*100);
   const what=st.update?'更新':'安装';
   let h='';
+  document.title=`${what} Music Atlas`;
   if(st.phase==='welcome'){
-    h=`<h1>${what} Music Atlas ${esc(st.version)}</h1><p class="sub">${st.update?'检测到这台电脑装过 Music Atlas，这次会换成新版本，评分、备注这些都会保留。':'给网易云音乐加上列、筛选和图谱。整个过程大约一分钟。'}</p>
-    <div class="kv"><b>程序</b><span><code>${esc(st.install_dir)}</code></span><b>数据</b><span><code>${esc(st.data_dir)}</code></span></div>
-    <div class="box">开始前请确认：<br>· 网易云已经登录过；<br>· 网易云正在播放的话，过程中它会被关掉再打开一次。</div>
-    <div class="row"><button class="p" data-a="start">开始${what}</button></div>
-    <div class="note">只在这台电脑上进行，不会上传任何数据。旧的文件一律保留，不会被删除。</div>`;
+    h=`<h1>${what} Music Atlas ${esc(st.version)}</h1>
+    <p>${st.update?'评分、备注和自建属性会保留。':'安装前请先登录网易云音乐。'}过程中网易云会重启一次，正在播放的歌会中断。</p>
+    <dl><dt>程序</dt><dd>${esc(st.install_dir)}</dd><dt>数据</dt><dd>${esc(st.data_dir)}</dd></dl>
+    <div class="row"><button class="p" data-a="start">${what}</button></div>`;
   } else {
-    const title=st.phase==='done'?`${what}好了 🎉`:st.phase==='failed'?`${what}没有完成`:st.phase==='choose'?'请选一份数据':`正在${what}…`;
-    h=`<h1>${title}</h1><p class="sub">${st.phase==='done'?'打开网易云，进入任意一个歌单，列表上方会多出一行「图谱 · 列 · 筛选」。':st.phase==='failed'?'下面标红的那一步写了原因。处理好之后再双击一次安装程序就行，不会弄乱已经做好的部分。':'这个页面可以一直开着，跟着往下走就好。'}</p>
-    <div class="bar"><i style="width:${st.phase==='done'?100:pct}%"></i></div>${steps()}`;
-    if(st.phase==='done') h+=`<div class="row"><button class="p" data-a="close">完成</button><button data-a="data">打开数据文件夹</button></div><div class="note">以后要更新，下载新的安装包再双击一次就行。数据文件夹也可以在小圆点菜单里打开。</div>`;
-    if(st.phase==='failed') h+=`<div class="row"><button data-a="log">看运行日志</button><button data-a="close">关闭</button></div>`;
+    const f=st.phase;
+    const title=f==='done'?`${what}完成`:f==='failed'?`${what}失败`:f==='choose'?'要用哪份数据？':`正在${what}`;
+    const sub=f==='done'?(st.steps.some(s=>s.id==='connect'&&s.status==='ok')?'在网易云里打开一个歌单，列表上方会有「图谱 · 列 · 筛选」。':'网易云还没有连接，见下面最后一项。'):f==='failed'?'解决下面的问题后，重新打开安装程序。':'';
+    h=`<h1>${title}</h1>${sub?`<p>${sub}</p>`:''}${steps()}`;
+    if(f==='done') h+=`<div class="row"><button class="p" data-a="close">完成</button><button data-a="data">打开数据文件夹</button></div>`;
+    if(f==='failed') h+=`<div class="row"><button data-a="log">查看日志</button><button data-a="close">关闭</button></div>`;
   }
   if($('#app').dataset.h!==h){ $('#app').innerHTML=h; $('#app').dataset.h=h; }
 }
@@ -681,11 +686,11 @@ document.addEventListener('click',async e=>{
     if(k==='wait'||k==='skip') await post('/api/answer',{answer:k});
     if(k==='log') await post('/api/open',{what:'log'});
     if(k==='data') await post('/api/open',{what:'data'});
-    if(k==='close'){ await post('/api/quit'); document.body.innerHTML='<div class="wrap"><div class="card">可以关掉这个页面了。</div></div>'; return; }
+    if(k==='close'){ closed=true; $('#app').innerHTML='<p>可以关闭这个页面了。</p>'; await post('/api/quit'); return; }
   } finally { busy=false; }
   tick();
 });
-async function tick(){ try{ st=await (await fetch('/api/state')).json(); render(); }catch(e){} }
+async function tick(){ if(closed) return; try{ const s=await (await fetch('/api/state')).json(); if(closed) return; st=s; render(); }catch(e){} }
 tick(); setInterval(tick,600);
 </script></body></html>"""
 
