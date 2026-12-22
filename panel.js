@@ -3,7 +3,7 @@
   'use strict';
   if (window.__musicnotion && window.__musicnotion.installed) return;
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.5';
   const BINDING = '__musicnotion_rpc';
   const MASTER_NAME = '全部歌曲 · Music Atlas';
   const OLD_MASTER_NAMES = ['全部歌曲 · MusicNotion'];
@@ -53,6 +53,22 @@
     try { j = JSON.parse(t); } catch (e) { throw new Error(`接口返回异常（${r.status}）`); }
     if (j.code !== 200) throw new Error(`接口错误 ${j.code}${j.message ? '：' + j.message : j.msg ? '：' + j.msg : ''}`);
     return j;
+  }
+
+  // Several requests at once. After a failure that lane pauses; `max` failures in a row stop the whole run.
+  // Returns the error that stopped it, or null.
+  async function pool(list, size, max, fn) {
+    let i = 0, bad = 0, stop = null;
+    const lane = async () => {
+      while (i < list.length && !stop && !dead) {
+        const x = list[i++];
+        try { await fn(x); bad = 0; } catch (e) {
+          if (++bad >= max) stop = e; else await sleep(Math.min(8000, 1000 * bad));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(size, list.length) }, lane));
+    return stop;
   }
 
   // ================================================================ NCM adapter (client internals, tested on 3.1.0)
@@ -120,6 +136,14 @@
         const d = NCM.store().getState()['page:artistDetail'] || {}, id = ver || d.id, t = (d.artistTracks || {})[id] || {};
         NCM.store().dispatch({ type: 'page:artistDetail/onUpdate', payload: { artistTracks: Object.assign({}, d.artistTracks, { [id]: Object.assign({}, t, { records: list }) }) } });
       },
+    },
+    album: {
+      db: -8, name: '专辑页', root: '#page_pc_album', resetOnVer: true,
+      test: () => !!document.querySelector('#page_pc_album'),
+      ver() { return String((NCM.store().getState()['page:album'] || {}).id || ''); },
+      get() { const a = NCM.store().getState()['page:album'] || {}, e = (a.entities || {})[a.id]; return e && Array.isArray(e.tracks) ? e.tracks.filter(Boolean) : null; },
+      // the album model's own reducer merges { id, ...fields } into that album's entity
+      set(list, restore, ver) { const a = NCM.store().getState()['page:album'] || {}; NCM.store().dispatch({ type: 'page:album/setItem', payload: { id: ver || a.id, tracks: list } }); },
     },
     'rank:week': {
       db: -3, name: '听歌排行 · 最近一周', root: '#page_pc_personalhomepage .list',
@@ -302,10 +326,13 @@
       Sync.running = true; Sync.error = null;
       try {
         Sync.setStage('读取账号');
+        // the account rarely changes: ask for its playlists at the same time, and again only if it did
+        const lists = (uid) => post('/api/user/playlist', { uid, limit: 1000, offset: 0 });
+        const was = Sync.uid, early = was ? lists(was).catch(() => null) : null;
         const acc = await post('/api/nuser/account/get');
         Sync.uid = String(acc.account.id);
         Sync.setStage('读取歌单列表');
-        const res = await post('/api/user/playlist', { uid: Sync.uid, limit: 1000, offset: 0 });
+        const res = (was === Sync.uid && await early) || await lists(Sync.uid);
         const own = (res.playlist || []).filter((p) => String(p.userId) === Sync.uid);
         // master playlist
         let master = own.find((p) => String(p.id) === String(Sync.masterId)) ||
@@ -327,15 +354,16 @@
         const sources = own.filter((p) => String(p.id) !== Sync.masterId);
         const known = {};
         for (const p of await rpc('get_playlists')) known[p.id] = p;
-        let i = 0;
-        for (const p of sources) {
-          i++;
+        const changed = sources.filter((p) => {
           const k = known[String(p.id)];
-          if (!opts.force && k && k.update_time === p.updateTime && k.track_count === p.trackCount) continue;
-          Sync.setStage('同步歌单', `${i}/${sources.length} ${p.name}`);
+          return opts.force || !k || k.update_time !== p.updateTime || k.track_count !== p.trackCount;
+        });
+        let i = 0;
+        const failed = await pool(changed, 3, 1, async (p) => {
+          Sync.setStage('同步歌单', `${++i}/${changed.length} ${p.name}`);
           await Sync.syncOne(p.id, { own: 1, special: p.specialType });
-          await sleep(150);
-        }
+        });
+        if (failed) throw failed;   // never go on to 全部歌曲 with a playlist missing
         await rpc('prune_playlists', { keep: own.map((p) => String(p.id)) });
 
         await Sync.fillDetails();
@@ -349,21 +377,40 @@
         meta.clear();
         Cols.decorate();
         Sync.runWiki();
+        Sync._retried = false;
       } catch (e) {
         Sync.error = e.message;
+        const at = Sync.stage;
         Sync.setStage('');
         console.warn('[MusicNotion] sync failed', e);
+        try { await rpc('set_meta', { key: 'last_sync_error', value: { at: Math.floor(Date.now() / 1000), stage: at, msg: String(e.message || e) } }); } catch (x) { /* offline */ }
+        // most failures are a dropped request: one quiet retry a few minutes later
+        if (!Sync._retried) { Sync._retried = true; timers.push(setTimeout(() => Sync.run(), 3 * 60 * 1000)); }
       } finally {
         Sync.running = false;
         UI.updateStatus();
       }
     },
 
+    // A playlist with only the ids of its songs: about a tenth of the full answer, which repeats every song's details.
+    async readList(pid) {
+      const pl = (await post('/api/v6/playlist/detail', { id: pid, n: 0, s: 0 })).playlist;
+      return (pl.trackIds || []).length < (pl.trackCount || 0) ? Sync.readFull(pid) : pl;
+    },
+    async readFull(pid) { return (await post('/api/v6/playlist/detail', { id: pid, n: 100000, s: 0 })).playlist; },
+
     async syncOne(pid, extra = {}) {
-      const d = await post('/api/v6/playlist/detail', { id: pid, n: 100000, s: 0 });
-      const pl = d.playlist;
+      let pl = extra.list || await Sync.readList(pid);
+      let songs = (pl.tracks || []).map(NCM.normalize).filter(Boolean);
+      if (!songs.length) {
+        // songs the library doesn't know yet: read just those (all of the list when there are many, or when some
+        // can't be looked up one by one, such as uploads to the cloud disk)
+        const all = (pl.trackIds || []).map((t) => String(t.id)), miss = [];
+        for (let i = 0; i < all.length; i += 500) miss.push(...(await rpc('missing_info', { ids: all.slice(i, i + 500) })).detail);
+        if (miss.length && miss.length <= 400) songs = ((await post('/api/v3/song/detail', { c: JSON.stringify(miss.map((id) => ({ id }))) })).songs || []).map(NCM.normalize).filter(Boolean);
+        if (songs.length < miss.length) { pl = await Sync.readFull(pid); songs = (pl.tracks || []).map(NCM.normalize).filter(Boolean); }
+      }
       const tids = pl.trackIds || [];
-      const songs = (pl.tracks || []).map(NCM.normalize).filter(Boolean);
       await rpc('sync_playlist', {
         id: String(pl.id), name: pl.name, song_ids: tids.map((t) => String(t.id)), added_at: tids.map((t) => t.at || null),
         songs, own: extra.own, special: extra.special, update_time: pl.updateTime, is_master: extra.is_master || 0,
@@ -400,11 +447,14 @@
     async updateHere(here, auto) {
       const n = await rpc('mark_due', { ids: here.trackIds });
       if (here.pseudo) await Filter.ensureSynced(here.id);
-      if (!auto) toast(`正在更新「${here.name}」，共 ${n} 首，约需 ${Math.max(1, Math.round(n * 0.65 / 60))} 分钟`);
+      if (!auto) toast(`正在更新「${here.name}」，共 ${n} 首，${Sync.eta(n)}`);
       Sync.updating = here.id;
+      Sync.updateIds = here.trackIds.map((t) => (t && t.id != null ? t.id : t)).slice(0, 2000);
       Sync.refreshDetails(here.trackIds.map((t) => (t && t.id != null ? t.id : t)));
       if (!Sync.wiki.running) Sync.runWiki();
     },
+    LANES: 5,   // songs read at the same time
+    eta(n) { const m = n * 0.18 / 60; return m < 1 ? '不到 1 分钟' : `约需 ${Math.ceil(m)} 分钟`; },
     // opening a list whose last update was yesterday or earlier updates it quietly, without the 更新 button
     async autoUpdate() {
       const here = NCM.currentPlaylist();
@@ -463,12 +513,11 @@
           const ids = await rpc('albums_missing_year', { limit: 20 });
           if (!ids.length) break;
           const items = [];
-          for (const id of ids) {
+          await pool(ids, 4, Infinity, async (id) => {
             let pt = null;
             try { const a = await post('/api/v1/album/' + id); pt = (a.album && a.album.publishTime) || null; } catch (e) { /* mark as tried */ }
             items.push({ album_id: id, publish_time: pt });
-            await sleep(250);
-          }
+          });
           await rpc('set_album_years', { items });
           done += items.length;
           if (Sync.running) Sync.setStage('补全发行日期', `${done} 张专辑`);
@@ -483,8 +532,7 @@
     async checkMasterRemovals(cur) {
       if (!Sync.masterId) return { pending: [] };
       if (!cur) {
-        const d = await post('/api/v6/playlist/detail', { id: Sync.masterId, n: 100000, s: 0 });
-        cur = (d.playlist.trackIds || []).map((t) => String(t.id));
+        cur = ((await Sync.readList(Sync.masterId)).trackIds || []).map((t) => String(t.id));
       }
       const curSet = new Set(cur);
       let before = await rpc('get_meta', { key: 'master_seen' });
@@ -520,8 +568,8 @@
 
     async syncMaster() {
       Sync.setStage('同步全部歌曲');
-      const d = await post('/api/v6/playlist/detail', { id: Sync.masterId, n: 100000, s: 0 });
-      const cur = (d.playlist.trackIds || []).map((t) => String(t.id));
+      const list = await Sync.readList(Sync.masterId);
+      const cur = (list.trackIds || []).map((t) => String(t.id));
       const curSet = new Set(cur);
 
       // 1. songs the user deleted from the master since the last sync → delete them everywhere
@@ -549,8 +597,9 @@
         await post('/api/playlist/manipulate/tracks', { op: 'del', pid: Sync.masterId, trackIds: JSON.stringify(toDel.slice(i, i + 400)), imme: 'true' });
         await sleep(400);
       }
-      if (toAdd.length || toDel.length) await sleep(800);
-      await Sync.syncOne(Sync.masterId, { own: 1, is_master: 1 });
+      const moved = toAdd.length || toDel.length;
+      if (moved) await sleep(800);
+      await Sync.syncOne(Sync.masterId, { own: 1, is_master: 1, list: moved ? null : list });   // unchanged: what we just read still holds
       await rpc('set_meta', { key: 'master_seen', value: union });   // what 全部歌曲 holds now
       if (toAdd.length || toDel.length) toast(`全部歌曲已更新：新增 ${toAdd.length}，移除 ${toDel.length}`);
       UI.updateStatus();
@@ -570,41 +619,31 @@
       return { id: String(id), text: lines.join('\n') };
     },
 
-    // Wiki facts (language, BPM, genre…) and lyrics, one song at a time, slowly, in the background.
+    // Wiki facts (language, BPM, genre…) and lyrics, a few songs at a time, in the background.
     async runWiki() {
       if (Sync.wiki.running) return;
       Sync.wiki.running = true;
       try {
-        let failures = 0;
         while (!dead) {
           const pl = NCM.currentPlaylist();
           const prefer = pl ? pl.trackIds.slice(0, 2000) : [];
-          const wids = await rpc('songs_needing', { what: 'wiki', limit: 10, prefer });
-          const sids = wids.length < 10 ? await rpc('songs_needing', { what: 'similar', limit: 10 - wids.length, prefer }) : [];
+          const wids = await rpc('songs_needing', { what: 'wiki', limit: 40, prefer });
+          const sids = wids.length < 40 ? await rpc('songs_needing', { what: 'similar', limit: 40 - wids.length, prefer }) : [];
           const ids = [...new Set([...wids, ...sids])];
-          const lids = await rpc('songs_needing', { what: 'lyric', limit: 10, prefer });
+          const lids = await rpc('songs_needing', { what: 'lyric', limit: 40, prefer });
           if (!ids.length && !lids.length) break;
-          const items = [], lyrics = [];
-          for (const id of [...new Set([...ids, ...lids])]) {
-            if (ids.includes(id)) {
-              try { items.push(await Sync.fetchWiki(id)); failures = 0; } catch (e) {
-                failures++;
-                items.push({ id });   // mark as tried so we don't loop on it
-                if (failures >= 5) throw e;
-              }
-              await sleep(500);
-            }
-            if (lids.includes(id)) {
-              try { lyrics.push(await Sync.fetchLyric(id)); failures = 0; } catch (e) {
-                failures++;
-                lyrics.push({ id, text: '' });
-                if (failures >= 5) throw e;
-              }
-              await sleep(400);
-            }
+          const items = [], lyrics = [], tried = [], triedL = [];
+          const jobs = [...ids.map((id) => ['wiki', id]), ...lids.map((id) => ['lyric', id])];
+          const stop = await pool(jobs, Sync.LANES, 8, async ([kind, id]) => {
+            try { if (kind === 'wiki') items.push(await Sync.fetchWiki(id)); else lyrics.push(await Sync.fetchLyric(id)); }
+            catch (e) { (kind === 'wiki' ? tried : triedL).push(id); throw e; }
+          });
+          if (!stop) {   // one song that can't be read: mark it as tried so we don't loop on it (not when the network is down)
+            items.push(...tried.map((id) => ({ id }))); lyrics.push(...triedL.map((id) => ({ id, text: '' })));
           }
           if (items.length) await rpc('set_wiki', { items });
           if (lyrics.length) await rpc('set_lyrics', { items: lyrics });
+          if (stop) throw stop;
           Sync.wiki.done += items.length;
           for (const it of items) meta.delete(String(it.id));
           Cols.decorate();
@@ -650,12 +689,11 @@
         }
         for (const id of [...want.detail, ...want.comments]) meta.delete(id);
         if (details.length || want.comments.length) await Cols.decorateOnly();
-        for (let i = 0; i < want.wiki.length && !dead; i += 4) {
+        for (let i = 0; i < want.wiki.length && !dead; i += 8) {
           const items = [];
-          for (const id of want.wiki.slice(i, i + 4)) {
+          await pool(want.wiki.slice(i, i + 8), 4, Infinity, async (id) => {
             try { items.push(await Sync.fetchWiki(id)); } catch (e) { items.push({ id }); }
-            await sleep(450);
-          }
+          });
           await rpc('set_wiki', { items });
           for (const it of items) meta.delete(String(it.id));
           await Cols.decorateOnly();
@@ -671,14 +709,15 @@
       Sync._comments = true;
       try {
         const ids = await rpc('songs_needing', { what: 'comments', limit: 20000 });
-        for (let i = 0; i < ids.length && !dead; i += 200) {
-          const part = ids.slice(i, i + 200).map(String);
+        const parts = [];
+        for (let i = 0; i < ids.length; i += 200) parts.push(ids.slice(i, i + 200).map(String));
+        const stop = await pool(parts, 3, 3, async (part) => {
           const j = await post('/api/resource/commentInfo/list', { resourceType: 4, resourceIds: JSON.stringify(part) });
           const got = new Map(((j && j.data) || []).map((x) => [String(x.resourceId), x.commentCount]));
           await rpc('set_comments', { items: part.map((id) => ({ id, count: got.has(id) ? got.get(id) : null })) });
           for (const id of part) meta.delete(id);
-          await sleep(400);
-        }
+        });
+        if (stop) throw stop;
         if (ids.length) Cols.decorate();
       } catch (e) {
         console.warn('[MusicNotion] comment counts paused', e);
@@ -691,41 +730,52 @@
       if (Sync.memory.running || dead || Sync.wiki.running) return;
       Sync.memory.running = true;
       try {
-        let failures = 0;
+        // the full round (first listen / play counts / tags for the library) runs once a day, or when 「更新」 asks;
+        // otherwise only the songs just played are refreshed
+        const day0 = new Date(); day0.setHours(0, 0, 0, 0);
+        let last = 0;
+        try { last = Number(await rpc('get_meta', { key: 'memory_last' })) || 0; } catch (e) { /* first run */ }
+        let full = last * 1000 < day0.getTime();
+        const failed = new Map();   // songs that can't be read: left alone after two tries
         while (!dead) {
-          const cur = NCM.currentPlaylist();
-          const ids = await rpc('songs_needing', { what: 'memory', limit: 10, prefer: cur ? cur.trackIds.slice(0, 2000) : [] });
-          if (!ids.length) break;
-          const items = [];
-          for (const id of ids) {
-            try { items.push(await Sync.fetchWiki(id)); failures = 0; }
-            catch (e) { failures++; if (failures >= 5) throw e; }
-            await sleep(600);
+          // 「更新」 asked for one list: its songs (and those just played) go first, the rest of the daily round after
+          const upd = Sync.updating, cur = NCM.currentPlaylist();
+          const all = await rpc('songs_needing', { what: full && !upd ? 'memory' : 'played', limit: 20000, prefer: upd ? Sync.updateIds : cur ? cur.trackIds.slice(0, 2000) : [] });
+          const due = all.filter((id) => (failed.get(id) || 0) < 2);
+          Sync.memory.left = due.length;
+          UI.updateStatus();
+          if (!due.length) {
+            if (upd) { await Sync.updateDone(upd); continue; }
+            if (full) { full = false; try { await rpc('set_meta', { key: 'memory_last', value: Math.floor(Date.now() / 1000) }); } catch (e) { /* ignore */ } continue; }
+            break;
           }
+          const items = [];
+          const stop = await pool(due.slice(0, 40), Sync.LANES, 8, async (id) => {
+            try { items.push(await Sync.fetchWiki(id)); } catch (e) { failed.set(id, (failed.get(id) || 0) + 1); throw e; }
+          });
           if (items.length) await rpc('set_wiki', { items });
           for (const it of items) meta.delete(String(it.id));
           Cols.decorate();
-          const st = await rpc('stats');
-          Sync.memory.left = st.need_memory || 0;
-          UI.updateStatus();
+          if (stop) throw stop;
         }
         Sync.memory.left = 0;
-        try { await rpc('set_meta', { key: 'memory_last', value: Math.floor(Date.now() / 1000) }); } catch (e) { /* ignore */ }
-        if (Sync.updating) {
-          // 「更新」of one list: comment counts too, then work out its graph so opening it is quick
-          const pid = Sync.updating; Sync.updating = null;
-          await Sync.runComments();
-          try { await rpc('set_meta', { key: 'upd:' + pid, value: Math.floor(Date.now() / 1000) }); } catch (e) { /* ignore */ }
-          Graph.refreshLinks().then(() => UI.checkFresh());
-          UI.checkFresh();
-          toast('更新完成');
-        }
       } catch (e) {
         console.warn('[MusicNotion] play-history refresh paused', e);
+        if (Sync.updating && !dead) { Sync.updating = null; toast('更新没有完成，可能是网络不稳定。已更新的部分会保留，稍后可以再点一次', 5000); }
       } finally {
         Sync.memory.running = false;
         UI.updateStatus();
       }
+    },
+    // the songs of 「更新」 are done: comment counts too, then work out the graph so opening it is quick
+    async updateDone(pid) {
+      while (Sync.wiki.running && !dead) await sleep(500);   // new songs may still be on their way
+      await Sync.runComments();
+      if (Sync.updating === pid) Sync.updating = null;
+      try { await rpc('set_meta', { key: 'upd:' + pid, value: Math.floor(Date.now() / 1000) }); } catch (e) { /* ignore */ }
+      Graph.refreshLinks().then(() => UI.checkFresh());
+      UI.checkFresh();
+      toast('更新完成');
     },
     // notice which song is playing; a few minutes after it changes, refresh the songs that were played
     watchPlaying() {
@@ -876,6 +926,7 @@
     year:     { label: '发行日期', kind: 'range' },
     bpm:      { label: 'BPM', kind: 'range' },
     first_listen: { label: '第一次听', kind: 'range' },
+    fav: { get label() { return favLabel(); }, kind: 'range' },
     play_count:   { label: '播放次数', kind: 'range' },
     comment_count: { label: '评论数', kind: 'range' },
     album:    { label: '专辑', kind: 'list' },
@@ -910,10 +961,10 @@
     return { color: '#999', dash: [], w: 1, label: k };
   };
   const FIELD_ICON = { tag: '#', rating: '★', note: '¶', relation: '⇄', artist: '♪', language: '文', genre: '◐', rectag: '◇',
-    year: '◫', bpm: '♩', first_listen: '◷', play_count: '▷', comment_count: '✎', album: '◉', duration: '◔', liked: '♥', playlist: '≡', lyric: '❝', text: '⌕', auto: '✦' };
+    year: '◫', bpm: '♩', first_listen: '◷', fav: '♡', play_count: '▷', comment_count: '✎', album: '◉', duration: '◔', liked: '♥', playlist: '≡', lyric: '❝', text: '⌕', auto: '✦' };
   const FIELD_GROUPS = [
     ['', ['rating', 'liked', 'note', '@props']],
-    ['', ['artist', 'album', 'language', 'genre', 'rectag', 'year', 'duration', 'bpm', 'first_listen', 'play_count', 'comment_count', 'playlist']],
+    ['', ['artist', 'album', 'language', 'genre', 'rectag', 'year', 'duration', 'bpm', 'first_listen', 'fav', 'play_count', 'comment_count', 'playlist']],
   ];
   // Built-in field or a custom property ('prop:<id>')
   function F(key) {
@@ -928,7 +979,8 @@
   }
   const iconOf = (k) => (F(k).icon || FIELD_ICON[k] || '•');
   const SORTS = { '': '默认顺序', name: '歌名', artist: '歌手', year: '发行日期', language: '语种', bpm: 'BPM', genre: '曲风', rectag: '推荐标签',
-                  rating: '评分', first_listen: '第一次听', play_count: '播放次数', comment_count: '评论数', album: '专辑', duration: '时长', liked: '喜欢' };
+                  rating: '评分', first_listen: '第一次听', play_count: '播放次数', comment_count: '评论数', album: '专辑', duration: '时长', liked: '喜欢',
+                  get fav() { return favLabel(); } };
   const ARROW = (dir) => (dir === 'desc' ? '↓' : '↑');
 
   const Filter = {
@@ -1082,6 +1134,7 @@
     { key: 'rectag', label: '推荐标签', width: 96, min: 50 },
     { key: 'rating', label: '评分', width: 82, min: 76 },
     { key: 'first_listen', label: '第一次听', width: 96, min: 76 },
+    { key: 'fav', get label() { return favLabel(); }, width: 96, min: 76 },
     { key: 'play_count', label: '播放次数', width: 74, min: 52 },
     { key: 'comment_count', label: '评论数', width: 72, min: 52 },
   ];
@@ -1166,6 +1219,18 @@
   // all columns as they appear left to right: ours right after the title (歌手), 专辑, the rest of ours, 喜欢, 时长
   // every column after the title, ours and NetEase's own (专辑 / 喜欢 / 时长), in the user's order; the default puts
   // 歌手 first, then 专辑, our other columns, 喜欢, 时长. Rows are flex boxes, so CSS `order` lays them out this way.
+  // 收藏时间: in one of your own lists, when the song went into it (我喜欢的音乐: 喜欢时间); anywhere else, the earliest time it
+  // went into any of your lists (kept by the bridge even if it was removed and added again)
+  function favLabel() { const pl = NCM.currentPlaylist(); const e = pl && !pl.pseudo ? NCM.entity(pl.id) : null; return e && Number(e.specialType) === 5 ? '喜欢时间' : '收藏时间'; }
+  let _favCtx = null;
+  function favCtx() {
+    const pl = NCM.currentPlaylist();
+    if (!pl || pl.pseudo || !pl.isOwn || String(pl.id) === String(Sync.masterId) || pl.name === MASTER_NAME) return null;
+    const orig = Filter.original(pl.id) || (NCM.entity(pl.id) || {}).trackIds || [];
+    const key = pl.id + ':' + orig.length + ':' + (pl.updateTime || '');
+    if (!_favCtx || _favCtx.key !== key) _favCtx = { key, map: new Map(orig.map((t) => [String(t.id), t.at || null])) };
+    return _favCtx.map;
+  }
   function colSeq() {
     const cols = allCols().map((c) => Object.assign({ k: c.key }, c));
     const base = cols.filter((c) => c.after === 'title').concat([{ nat: 'album', k: 'nat:album' }], cols.filter((c) => c.after !== 'title'), [{ nat: 'oper', k: 'nat:oper' }, { nat: 'duration', k: 'nat:duration' }]);
@@ -1190,7 +1255,7 @@
     return base.slice().sort((a, b) => (pos.has(a.key) ? pos.get(a.key) : 900 + base.indexOf(a)) - (pos.has(b.key) ? pos.get(b.key) : 900 + base.indexOf(b)));
   }
   const meta = new Map(); // song id -> meta from DB
-  const COL_DEFAULT = { artist: true, year: true, language: true, bpm: true, genre: false, rectag: false, rating: true, tags: true, first_listen: false, play_count: false, comment_count: false };
+  const COL_DEFAULT = { artist: true, year: true, language: true, bpm: true, genre: false, rectag: false, rating: true, tags: true, first_listen: false, fav: false, play_count: false, comment_count: false };
   let colOn = Object.assign({}, COL_DEFAULT);
   let colW = {};   // user-set widths: our column keys plus native 'title' / 'album'
   api._colW = () => colW;
@@ -1214,7 +1279,9 @@
         const sf = Theme.rgb(cs.getPropertyValue('--colorBackgroundWhite')), pg = Theme.rgb(cs.getPropertyValue('--colorBackground'));
         const surface = sf && Theme.lum(sf) < 0.35 ? `rgb(${sf.slice(0, 3)})` : '#2b2b32';
         const page = pg && Theme.lum(pg) < 0.35 ? `rgb(${pg.slice(0, 3)})` : '#1e1e24';
-        css = `html.mn-dark { --mn-surface: ${surface}; --mn-page: ${page}; }`;
+        // menus and the drawer sit one step lighter than the page, or their edges vanish into it
+        const base = Theme.rgb(surface) || [43, 43, 50], pop = `rgb(${base.slice(0, 3).map((v) => Math.round(v + (255 - v) * 0.075)).join(',')})`;
+        css = `html.mn-dark { --mn-surface: ${surface}; --mn-page: ${page}; --mn-pop: ${pop}; }`;
       }
       let st = document.getElementById('musicnotion-theme');
       if (!st) { st = document.createElement('style'); st.id = 'musicnotion-theme'; document.head.appendChild(st); }
@@ -1237,14 +1304,18 @@
   };
 
   const ROW_CSS = `
-    :root { --mn-ink: 40,50,72; --mn-surface: #fff; --mn-page: #f7f9fc; --mn-glass: rgba(255,255,255,.85); }
-    html.mn-dark { --mn-ink: 255,255,255; --mn-glass: rgba(44,44,52,.82); }
+    :root { --mn-ink: 40,50,72; --mn-surface: #fff; --mn-page: #f7f9fc; --mn-glass: rgba(255,255,255,.85);
+      /* floating layers (menus, drawer, date picker), and coloured text that must stay readable on them */
+      --mn-pop: var(--mn-surface); --mn-ring: rgba(15,15,15,.06); --mn-shade: rgba(15,15,15,.16); --mn-accent-ink: #e5323e; --mn-danger: #c43c3c; --mn-ok: #0f7b6c; }
+    html.mn-dark { --mn-ink: 255,255,255; --mn-glass: rgba(44,44,52,.82);
+      --mn-pop: #26262e; --mn-ring: rgba(255,255,255,.1); --mn-shade: rgba(0,0,0,.5); --mn-accent-ink: #ff6f79; --mn-danger: #ff7a7a; --mn-ok: #35b597; }
     footer.mn-above { z-index: 2147483060 !important; }
+    html.mn-graph-open .cmd-portal { z-index: 2147483070 !important; }
     footer.mn-onart [class*=DefaultBarWrapper] { background: transparent !important; transition: background .4s; }
     footer.mn-onart, footer.mn-onart * { color: rgba(255,255,255,.9) !important; border-color: rgba(255,255,255,.12) !important; }
     footer.mn-onart svg [fill]:not([fill=none]):not([fill="#fff"]):not([fill="white"]) { fill: currentColor; }
     .mn-td { display: flex; align-items: center; align-self: stretch; flex: 0 0 auto; overflow: hidden; white-space: nowrap; padding: 0 8px;
-      font-family: inherit; font-size: inherit; line-height: 1.3; color: inherit; box-sizing: border-box; }
+      font-family: inherit; font-size: inherit; line-height: 1.3; color: inherit; box-sizing: border-box; font-variant-numeric: tabular-nums; }
     div.tr > .mn-td { font-size: 13px; color: var(--colorBlack55, rgba(var(--mn-ink),.55)); }
     .mn-th { cursor: pointer; user-select: none; }
     .mn-th:hover .mn-th-l { color: var(--colorBlack85, rgb(var(--mn-ink))); }
@@ -1275,6 +1346,7 @@
     .mn-ag { display: inline-flex; align-items: center; min-width: 0; overflow: hidden; }
     .mn-ag:hover .mn-go, .td-album:hover .mn-go { display: inline-block; }
     .td-album .album-more { display: flex; align-items: center; }
+    .td-album .album-more > a { min-width: 0; overflow: hidden; text-overflow: ellipsis; }   /* long names end in … instead of being cut */
     /* clickable values (ours and NetEase's 专辑): one colour, darker on hover, never underlined */
     .mn-td .mn-a:hover { color: var(--colorBlack85, rgb(var(--mn-ink))); text-decoration: none; }
     .mn-flow .td-album, .mn-flow .td-album a { color: var(--colorBlack55, rgba(var(--mn-ink),.55)) !important; text-decoration: none !important; }
@@ -1287,7 +1359,7 @@
     div.tr:not(:hover) .mn-stars.mn-unrated { visibility: hidden; }
     .mn-stars span:hover, .mn-stars span:hover ~ span { }
     .mn-tags { display: flex; gap: 4px; align-items: center; min-width: 0; cursor: pointer; height: 100%; flex: 1; }
-    .mn-pill { padding: 1px 7px; border-radius: 4px; background: rgba(252,61,73,.10); color: #1f6fbf; font-size: 12px; flex: none; max-width: 90px; overflow: hidden; text-overflow: ellipsis; }
+    .mn-pill { padding: 1px 7px; border-radius: 4px; background: rgba(252,61,73,.10); color: var(--mn-accent-ink); font-size: 12px; flex: none; max-width: 90px; overflow: hidden; text-overflow: ellipsis; }
     .mn-pill:hover { background: rgba(252,61,73,.2); }
     .mn-pill-g { background: rgba(var(--mn-ink),.07); color: rgba(var(--mn-ink),.8); }
     .mn-pill-g:hover { background: rgba(var(--mn-ink),.13); }
@@ -1322,7 +1394,7 @@
     visible() { return allCols().filter((c) => colOn[c.key] !== false && (colOn[c.key] || c.prop)); },
 
     ensureCells(tr, header) {
-      const sig = Cols.visible().map((c) => c.key + (c.prop ? c.prop.name : '')).join(',');
+      const sig = Cols.visible().map((c) => c.key + (c.prop ? c.prop.name : '') + c.label).join(',');
       if (tr.dataset.mnCols === sig) return;
       tr.querySelectorAll(':scope > .mn-td').forEach((n) => n.remove());
       const title = tr.querySelector(header ? ':scope > .th-title' : ':scope > .td-title');
@@ -1418,6 +1490,9 @@
         } else if (k === 'first_listen') {
           if (m.first_listen) cell.innerHTML = `<span>${fmtDay(Number(m.first_listen))}</span>`;
           else cell.innerHTML = '';
+        } else if (k === 'fav') {
+          const ctx = favCtx(), t = ctx ? ctx.get(String(id)) : m.fav;
+          cell.innerHTML = t ? `<span>${fmtDay(Number(t))}</span>` : '';
         } else if (k.startsWith('prop:')) {
           const pid = k.slice(5), p = Props.get(pid), v = (m.props || {})[pid];
           if (!p || v == null || (Array.isArray(v) && !v.length)) { cell.innerHTML = '<span class="mn-add" data-open="1">＋</span>'; cell.dataset.open = '1'; }
@@ -1695,6 +1770,23 @@
         Layout.x = 0;
         viewer.classList.remove('mn-hs');
         viewer.style.marginLeft = '';
+        // no scrolling and 标题 / 专辑 set to fixed widths: nothing stretches, so the spare room is shared out
+        // among the columns in proportion to their widths (序号 / 操作 / 时长 keep their size)
+        if (hr) {
+          const vis = [...hr.children].filter((k) => getComputedStyle(k).display !== 'none');
+          const has = (nk) => vis.some((k) => k.classList.contains('th-' + nk));
+          if ((!has('title') || colW.title) && (!has('album') || colW.album) && vis.length) {
+            for (const k of vis) {
+              let sel = '', w = 0;
+              if (k.classList.contains('mn-td')) { sel = `.mn-c-${cssKey(k.dataset.col)}`; w = Layout.width(k.dataset.col); }
+              else {
+                const m = /\bth-([a-z]+)/.exec(k.className);
+                if (m && (m[1] === 'title' || m[1] === 'album')) { sel = `.td-${m[1]},.mn-flow .tr>.th-${m[1]}`; w = colW[m[1]]; }
+              }
+              if (sel && w > 0) css += `.mn-flow .tr>${sel}{flex-grow:${w}!important;max-width:none!important;}`;
+            }
+          }
+        }
       }
       if (Layout.style.textContent !== css) Layout.style.textContent = css;
       Layout.bindFlow(flow);
@@ -1820,6 +1912,59 @@
   }
   api.play = play;
 
+  async function songDetails(order) {
+    const songs = [];
+    for (let i = 0; i < order.length; i += 400) {
+      const d = await post('/api/v3/song/detail', { c: JSON.stringify(order.slice(i, i + 400).map((id) => ({ id }))) });
+      const byId = new Map((d.songs || []).map((x) => [String(x.id), x]));
+      for (const id of order.slice(i, i + 400)) if (byId.has(id)) songs.push(byId.get(id));
+    }
+    // in the shape NetEase's play list expects: string ids (the list marks the playing row by comparing them)
+    // and artists / album beside ar / al (without them the player shows 未知歌手)
+    return songs.map((x) => Object.assign({}, x, { id: String(x.id), artists: x.ar || x.artists || [], album: x.al || x.album || {}, duration: x.dt || x.duration }));
+  }
+
+  // where the songs came from, so the player names the list and the page marks the playing row
+  function listSource(pl) {
+    return pl && !pl.pseudo ? { resource: { id: String(pl.id), name: pl.name }, from: { scene: 'playlist', text: pl.name, href: '/playlist/' + pl.id } }
+      : { resource: {}, from: { scene: 'artist', text: (pl && pl.name) || '', href: NCM.path() } };
+  }
+  function listAction(actionId, songs, pl) {
+    const src = listSource(pl);
+    return NCM.store().dispatch({ type: 'async:action/doAction', payload: { actionId, data: { resource: src.resource, resourceType: 'track', from: Object.assign({ listData: songs }, src.from) } } });
+  }
+
+  // 播放这 N 首: NetEase's own "play all" with exactly these songs, which replaces the play list
+  async function playShown(ids, pid) {
+    const pl = NCM.currentPlaylist();
+    try {
+      const songs = await songDetails(ids);
+      if (!songs.length) { toast('未能获取歌曲信息，请稍后再试'); return; }
+      // when the queue already comes from this same list, NetEase only jumps to the song instead of replacing:
+      // go through a neutral source first
+      const cur = ((NCM.store().getState().playing || {}).curPlaying || {}).href;
+      if (cur && cur === listSource(pl).from.href) { await listAction('playAll', songs, null); await sleep(400); }
+      await listAction('playAll', songs, pl);
+      await sleep(900);
+      const n = Graph.queueLen();
+      toast(n === songs.length || n == null ? `正在播放筛选出的 ${songs.length} 首` : `已开始播放（播放列表现在有 ${n} 首）`);
+    } catch (e) { toast('播放失败：' + e.message); void pid; }
+  }
+
+  // 加入播放列表: hand the songs to NetEase's own "add to play list" action
+  async function queueSongs(order, label) {
+    try {
+      const songs = await songDetails(order);
+      if (!songs.length) { toast('未能获取歌曲信息，请稍后再试'); return; }
+      const before = Graph.queueLen();
+      await listAction('addToPlayList', songs, NCM.currentPlaylist());
+      await sleep(700);
+      const after = Graph.queueLen();
+      const added = after != null && before != null ? after - before : null, dup = added != null && added >= 0 ? songs.length - added : 0;
+      toast(`已把${label}加入播放列表` + (dup > 0 && added > 0 ? `（其中 ${dup} 首已在列表中）` : added === 0 ? '（均已在列表中）' : ''));
+    } catch (e) { toast('添加失败：' + e.message); }
+  }
+
   async function scrollToIndex(index, songId) {
     for (let attempt = 0; attempt < 25; attempt++) {
       const any = document.querySelector('div.tr[data-index]');
@@ -1837,7 +1982,7 @@
   }
 
   const fmtDay = (ms) => { if (!ms) return ''; const d = new Date(Number(ms)); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-  const isDateField = (k) => k === 'year' || k === 'first_listen' || (String(k).startsWith('prop:') && ['date', 'year'].includes((Props.get(k.slice(5)) || {}).type));
+  const isDateField = (k) => k === 'year' || k === 'first_listen' || k === 'fav' || (String(k).startsWith('prop:') && ['date', 'year'].includes((Props.get(k.slice(5)) || {}).type));
   const rangeLabel = (lo, hi, isDate) => {
     if (isDate) {
       const y = (v) => (v ? String(v).slice(0, 4) : '');
@@ -1853,7 +1998,126 @@
   // 123456 → 12.3万, like NetEase writes big numbers
   const fmtDur = (sec) => (sec == null || sec === '' ? '' : `${Math.floor(sec / 60)}:${String(Math.round(sec % 60)).padStart(2, '0')}`);
   const fmtCount = (n) => (n == null ? '' : n >= 100000000 ? (n / 100000000).toFixed(1).replace(/\.0$/, '') + '亿' : n >= 10000 ? (n / 10000).toFixed(1).replace(/\.0$/, '') + '万' : String(n));
-  const coverUrl = (u, px) => u ? u.replace(/^http:\/\/(p\d+\.music\.126\.net)/, 'https://$1') + `?param=${px}y${px}` : '';
+
+  // Every cover we show goes through here. What is being looked at comes first (2: panels and details, 1: the songs
+  // lit in the graph, 0: the rest of the graph). NetEase's client fetches only about three pictures at a time however
+  // many are asked for, so we never hand it more than that: whatever matters next goes next, instead of waiting
+  // behind hundreds of dots. The 72 px webp is what its own song lists use, and comes twice as fast as other sizes.
+  // Now and then a picture gets stuck: if others keep arriving meanwhile, another server is asked as well (they all hold
+  // the same pictures) and the first answer wins. If nothing arrives at all the servers are out of reach: asking more
+  // would only lengthen the queue, so we wait for the error (about 5 s) and try again shortly after. Only https: plain http can hang for seconds and hold up the rest.
+  const BLANK = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const Covers = {
+    all: new Map(), wait: [[], [], []], active: 0, slow: {}, okAt: 0, RETRY: 3000, ROOM: 3, S: 72, L: 140,
+    parts(u) { const m = /^https?:\/\/(p\d+)\.music\.126\.net(\/[^?]+)/.exec(u || ''); return m && { host: m[1], path: m[2] }; },
+    entry(u, px) {
+      const w = Covers.parts(u), key = (w ? w.path : u) + '@' + px;
+      let e = Covers.all.get(key);
+      if (!e) Covers.all.set(key, e = { u, px, state: '', img: null, src: '', at: 0, subs: [] });   // state: '' | wait | load | ok | fail
+      return e;
+    },
+    // ask for a cover; `then(e)` runs once it is there or given up on (e.state 'ok' / 'fail')
+    want(u, px, pr, then) {
+      const e = Covers.entry(u, px);
+      if (e.state === 'ok') { if (then) then(e); return e; }
+      if (e.state === 'fail' && Date.now() - e.at < Covers.RETRY) { if (then) then(e); return e; }
+      if (then) e.subs.push(then);
+      if (e.state === 'load' || (e.state === 'wait' && e.pr >= pr)) return e;
+      if (e.state === 'wait') { const q = Covers.wait[e.pr], i = q.indexOf(e); if (i >= 0) q.splice(i, 1); }
+      e.state = 'wait'; e.pr = pr; Covers.wait[pr].push(e);
+      Covers.next();
+      return e;
+    },
+    // the graph asks again on every frame for what is on screen now: forget what it asked for before
+    dropGraph() { for (const pr of [0, 1]) { for (const e of Covers.wait[pr]) e.state = ''; Covers.wait[pr] = []; } },
+    next() {
+      for (const pr of [2, 1, 0]) while (Covers.wait[pr].length && Covers.active < Covers.ROOM) Covers.load(Covers.wait[pr].shift());
+      // nothing to do while the graph is open: fetch the covers it hasn't shown yet, so moving around finds them ready
+      while (Covers.active < 2 && Date.now() > (Covers.rest || 0) && Graph.el() && Graph.el().classList.contains('open')) {
+        const nodes = Graph.nodes || [];
+        if (Covers.of !== nodes) { Covers.of = nodes; Covers.i = 0; }
+        while (Covers.i < nodes.length && !(nodes[Covers.i].cover && Covers.entry(nodes[Covers.i].cover, Covers.S).state === '')) Covers.i++;
+        if (Covers.i >= nodes.length) break;
+        Covers.load(Covers.entry(nodes[Covers.i++].cover, Covers.S));
+      }
+    },
+    urls(e) {
+      const w = Covers.parts(e.u);
+      if (!w) return [e.u];
+      const bad = (h) => (Covers.slow[h] || 0) > Date.now() ? 1 : 0;
+      return [...new Set([w.host, 'p1', 'p2'])].sort((a, b) => bad(a) - bad(b))
+        .map((h) => `https://${h}.music.126.net${w.path}?imageView=&thumbnail=${e.px}y${e.px}&type=webp&rotate=0&tostatic=0`);
+    },
+    load(e) {
+      e.state = 'load'; Covers.active++;
+      const urls = Covers.urls(e), tries = [];
+      let i = 0, failed = 0, over = false, timer = 0;
+      const end = (img) => {
+        if (over) return;
+        over = true; clearTimeout(timer); Covers.active--;
+        for (const t of tries) if (t !== img) { t.onload = t.onerror = null; t.src = BLANK; }
+        e.state = img ? 'ok' : 'fail'; e.img = img || null; e.src = img ? img.src : ''; e.at = Date.now();
+        if (img) Covers.okAt = e.at;
+        else {
+          Covers.rest = e.at + 60000;
+          clearTimeout(Covers.again);   // the graph asks for what it still misses when it is drawn again
+          Covers.again = setTimeout(() => { if (!dead && Graph.el() && Graph.el().classList.contains('open')) Graph.redraw(); }, Covers.RETRY + 500);
+        }
+        for (const f of e.subs.splice(0)) { try { f(e); } catch (x) { /* its element is gone */ } }
+        if (!dead) Covers.next();
+      };
+      const go = () => {
+        clearTimeout(timer);
+        if (over) return;
+        if (i >= urls.length) { timer = setTimeout(() => end(null), 6000); return; }
+        const img = new Image(), url = urls[i++], host = url.slice(8, 10);
+        tries.push(img);
+        img.onload = () => end(img);
+        img.onerror = () => { Covers.slow[host] = Date.now() + 60000; if (++failed >= urls.length) end(null); else if (img === tries[tries.length - 1]) go(); };
+        img.src = url;
+        const began = Date.now();
+        const check = () => {
+          if (Covers.okAt > began) { Covers.slow[host] = Date.now() + 60000; go(); }   // only this one is stuck
+          else if (Date.now() - began > 12000) go();
+          else timer = setTimeout(check, 500);
+        };
+        timer = setTimeout(check, 2500);
+      };
+      go();
+    },
+    // <img> for a cover; the watcher below fills it in as soon as it is on the page. A bigger one starts with the small one.
+    html(u, px, cls = '') {
+      const e = Covers.entry(u, px), small = Covers.entry(u, Covers.S), now = e.src || small.src;
+      return `<img class="${cls}${now ? '' : ' nocover'}" src="${esc(now || BLANK)}"${e.src ? '' : ` data-cover="${esc(u)}" data-px="${px}"`}>`;
+    },
+    fill(el, n = 0) {
+      const u = el.dataset.cover, px = Number(el.dataset.px);
+      let full = false;
+      const show = (e, last) => {
+        if (!el.isConnected || dead || full || e.state !== 'ok') return;
+        full = last; el.src = e.src; el.classList.remove('nocover');
+        const bg = el.classList.contains('cv') && el.closest('.hd') && el.closest('.hd').querySelector('.bg');
+        if (bg) bg.style.backgroundImage = `url('${e.src}')`;   // the drawer's blurred header uses the same picture
+      };
+      if (px > Covers.S && el.classList.contains('nocover')) Covers.want(u, Covers.S, 2, (e) => show(e, false));
+      Covers.want(u, px, 2, (e) => {
+        show(e, true);
+        if (e.state !== 'ok' && n < 5) setTimeout(() => { if (el.isConnected && !dead) Covers.fill(el, n + 1); }, [3500, 5000, 10000, 20000, 40000][n]);
+      });
+    },
+    watch(root) {
+      const mo = new MutationObserver((list) => {
+        for (const m of list) for (const el of m.addedNodes) {
+          if (el.nodeType !== 1) continue;
+          if (el.matches('img[data-cover]')) Covers.fill(el);
+          for (const x of el.querySelectorAll('img[data-cover]')) Covers.fill(x);
+        }
+      });
+      mo.observe(root, { childList: true, subtree: true });
+      cleanups.push(() => mo.disconnect());
+    },
+  };
+  api.Covers = Covers;
 
   // ================================================================ shared UI bits (shadow DOM)
   const IS_WIN = /Win/i.test(navigator.platform || navigator.userAgent);
@@ -1868,8 +2132,8 @@
     ::-webkit-scrollbar-thumb:hover { background-color: rgba(var(--mn-ink), .4); }` : ''}
     .ui { font: 13px/1.5 -apple-system, "PingFang SC", "Helvetica Neue", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Yu Gothic UI", sans-serif; color: rgb(var(--mn-ink)); }
     /* our date picker */
-    .mn-dp { position: fixed; z-index: 2147483400; width: 252px; padding: 10px 10px 8px; border-radius: 12px; background: var(--mn-surface);
-      box-shadow: 0 10px 32px rgba(0,0,0,.18), 0 0 0 1px rgba(var(--mn-ink),.06); font: 13px/1.4 -apple-system, "PingFang SC", "Helvetica Neue", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Yu Gothic UI", sans-serif;
+    .mn-dp { --mn-surface: var(--mn-pop); position: fixed; z-index: 2147483400; width: 252px; padding: 10px 10px 8px; border-radius: 12px; background: var(--mn-surface);
+      box-shadow: 0 10px 32px var(--mn-shade), 0 0 0 1px var(--mn-ring); font: 13px/1.4 -apple-system, "PingFang SC", "Helvetica Neue", "Microsoft YaHei UI", "Microsoft YaHei", "Segoe UI", "Yu Gothic UI", sans-serif;
       color: rgb(var(--mn-ink)); user-select: none; font-variant-numeric: tabular-nums; }
     .mn-dp .dph { display: flex; align-items: center; justify-content: space-between; margin: 0 2px 6px; }
     .mn-dp .dph b { font-weight: 600; font-size: 14px; padding: 3px 8px; border-radius: 6px; cursor: pointer; }
@@ -1903,7 +2167,7 @@
     .chip.neg { background: rgba(var(--mn-ink),.06); color: rgb(var(--mn-ink)); }
     .chip .x { width: 18px; height: 18px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; opacity: .6; }
     .chip .x:hover { opacity: 1; background: rgba(0,0,0,.08); }
-    .muted { color: rgba(var(--mn-ink),.45); }
+    .muted { color: rgba(var(--mn-ink),.55); }
     .lnk { cursor: pointer; } .lnk:hover { text-decoration: underline; }
     .totop { position: fixed; right: 30px; bottom: 100px; z-index: 2147483000; width: 42px; height: 42px; border-radius: 21px; border: none; cursor: pointer;
       background: var(--mn-glass); color: rgb(var(--mn-ink)); box-shadow: 0 2px 12px rgba(var(--mn-ink),.18); display: flex; align-items: center; justify-content: center;
@@ -1914,17 +2178,25 @@
       border-radius: 6px; background: var(--mn-surface); outline: none; }
     input:focus, textarea:focus { border-color: #fc3d49; box-shadow: 0 0 0 2px rgba(252,61,73,.15); }
     textarea { min-height: 72px; resize: vertical; line-height: 1.5; }
-    .pop { position: fixed; z-index: 2147483200; min-width: 220px; max-width: 320px; max-height: 420px; overflow: auto; background: var(--mn-surface);
-      border-radius: 10px; box-shadow: 0 0 0 1px rgba(15,15,15,.06), 0 6px 24px rgba(15,15,15,.16); padding: 6px; }
+    .pop { --mn-surface: var(--mn-pop); position: fixed; z-index: 2147483200; min-width: 220px; max-width: 320px; max-height: 420px; overflow: auto; background: var(--mn-surface);
+      border-radius: 10px; box-shadow: 0 0 0 1px var(--mn-ring), 0 8px 28px var(--mn-shade); padding: 6px; }
+    .pop.in { animation: mn-pop-in .14s cubic-bezier(.2,.8,.3,1); transform-origin: top; }
+    @keyframes mn-pop-in { from { opacity: 0; transform: translateY(-4px) scale(.985); } }
+    button:focus-visible { outline: 2px solid rgba(252,61,73,.5); outline-offset: 1px; }
+    @media (prefers-reduced-motion: reduce) { .pop.in { animation: none; } .drawer, .totop, .toast { transition-duration: .01s !important; } }
+    /* a cover on its way, or one that could not be loaded: a quiet note instead of the browser's broken-picture mark */
+    img.nocover { background: rgba(var(--mn-ink),.08) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23999' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.5 17V6.5l8-1.5v10'/%3E%3Ccircle cx='7.5' cy='17' r='2'/%3E%3Ccircle cx='15.5' cy='15' r='2'/%3E%3C/svg%3E") center / 46% no-repeat !important; }
     .pop .item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
     .pop .item:hover, .pop .item.sel { background: rgba(var(--mn-ink),.06); }
-    .pop .item .n { margin-left: auto; font-size: 11px; color: rgba(var(--mn-ink),.4); }
-    .pop .sec { font-size: 11px; color: rgba(var(--mn-ink),.45); padding: 6px 8px 2px; }
+    .pop .item .n { margin-left: auto; font-size: 11px; color: rgba(var(--mn-ink),.5); }
+    .pop .sec { font-size: 11px; color: rgba(var(--mn-ink),.55); padding: 6px 8px 2px; }
     .pop .sep { height: 1px; background: rgba(var(--mn-ink),.08); margin: 4px 0; }
     .pop .box { padding: 4px 4px 6px; }
     .pop .ck { width: 14px; height: 14px; border-radius: 3px; border: 1.5px solid rgba(var(--mn-ink),.3); flex: none; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; color: #fff; }
     .pop .syncrow { display: flex; align-items: center; gap: 12px; padding: 8px 10px; min-width: 250px; }
-    .pop .syncrow > div { flex: 1; } .pop .syncrow .muted { font-size: 12px; margin-top: 2px; }
+    .pop .syncrow > div { flex: 1; min-width: 0; } .pop .syncrow b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pop .syncrow .btn { flex: none; background: rgba(var(--mn-ink),.07); border-radius: 14px; padding: 0 14px; font-size: 12px; } .pop .syncrow .btn:hover { background: rgba(var(--mn-ink),.13); }
+    .pop .syncrow .btn:disabled { opacity: .45; cursor: default; } .pop .syncrow .muted { font-size: 12px; margin-top: 2px; }
     .pop .pback { cursor: pointer; font-size: 18px; line-height: 1; padding: 0 8px 0 2px; color: rgba(var(--mn-ink),.5); }
     .pop .pback:hover { color: #fc3d49; }
     .pop .frows { padding: 2px 0; }
@@ -1963,7 +2235,8 @@
     .pop.colsp .newprop .seg button { padding: 0 6px; }
     .pop .fi { width: 20px; height: 20px; border-radius: 5px; background: rgba(var(--mn-ink),.06); color: rgba(var(--mn-ink),.6); display: inline-flex;
       align-items: center; justify-content: center; font-size: 11px; flex: none; }
-    .pop .phd { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .pop .phd { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 2px 8px; margin-bottom: 4px; }
+    .pop .box .phd { padding: 0 4px; }
     .pop .vrow { position: relative; overflow: hidden; }
     .pop .vrow .bar { position: absolute; left: 0; top: 2px; bottom: 2px; background: rgba(var(--mn-ink),.045); border-radius: 6px; pointer-events: none; }
     .pop .vrow.inc .bar { background: rgba(252,61,73,.1); } .pop .vrow.exc .bar { background: rgba(var(--mn-ink),.08); }
@@ -1976,7 +2249,7 @@
     .pop .vl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .pop .pft { font-size: 11px; color: rgba(var(--mn-ink),.4); padding: 6px 8px 2px; line-height: 1.5; }
     .pop .lnk2 { color: #fc3d49; cursor: pointer; font-weight: 400; margin-left: 6px; font-size: 11px; }
-    .pop .lnk2.danger { color: #c43c3c; margin-left: 0; font-size: 12px; }
+    .pop .lnk2.danger { color: var(--mn-danger); margin-left: 0; font-size: 12px; }
     .pop .hist { display: flex; align-items: flex-end; gap: 2px; height: 60px; margin: 8px 2px 4px; user-select: none; cursor: pointer; }
     .pop .hb { flex: 1; min-width: 3px; background: rgba(var(--mn-ink),.12); border-radius: 2px 2px 0 0; transition: background .1s; }
     .pop .hb:hover { background: rgba(var(--mn-ink),.24); } .pop .hb.on { background: #fc3d49; } .pop .hb.on:hover { background: #e8333f; }
@@ -1986,7 +2259,7 @@
     .pop .rin input { width: 96px; height: 30px; text-align: center; background: rgba(var(--mn-ink),.05); border-color: transparent; border-radius: 8px; font-variant-numeric: tabular-nums; }
     .pop .rin input:focus { background: var(--mn-surface); border-color: rgba(var(--mn-ink),.2); box-shadow: none; }
     .pop .rin .rdash, .pop .rin .ru { color: rgba(var(--mn-ink),.4); font-size: 12px; }
-    .pop .chip2.on { background: rgba(252,61,73,.12); color: #e5323e; }
+    .pop .chip2.on { background: rgba(252,61,73,.12); color: var(--mn-accent-ink); }
     .pop .hax { display: flex; justify-content: space-between; font-size: 11px; color: rgba(var(--mn-ink),.4); }
     .pop .presets { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 12px; }
     .pop .rng .presets { flex-wrap: nowrap; gap: 5px; } .pop .rng .chip2 { flex: none; white-space: nowrap; padding: 4px 9px; }
@@ -2030,7 +2303,14 @@
     for (const ev of ['keydown', 'keyup', 'keypress']) host.addEventListener(ev, (e) => e.stopPropagation());
     ovRoot = host.attachShadow({ mode: 'open' });
     ovRoot.innerHTML = `<style>${BASE_CSS}${DRAWER_CSS}${GRAPH_CSS}</style><div class="ui"><div class="pops"></div><div class="drawer-wrap"></div><div class="toast"></div></div>`;
+    Covers.watch(ovRoot);
     ovRoot.addEventListener('click', (e) => Pop.onClick(e));
+    // Esc also closes a menu or the drawer when the keyboard is still on NetEase's page (the graph handles its own)
+    const onEsc = (e) => {
+      if (e.key !== 'Escape' || dead || e.composedPath().includes(host) || (Graph.el() && Graph.el().classList.contains('open'))) return;
+      if (Pop.cur) Pop.close(); else if (Drawer.el() && Drawer.el().classList.contains('open')) Drawer.close();
+    };
+    document.addEventListener('keydown', onEsc, true); cleanups.push(() => document.removeEventListener('keydown', onEsc, true));
     ovRoot.addEventListener('mousedown', colDragStart);
     // Chinese / Japanese input methods: while a word is being composed, the letters in the box are not text yet.
     // Don't react to them (re-rendering mid-word breaks the IME), and don't let the Enter that picks the word submit it.
@@ -2291,7 +2571,7 @@
             else if (cond && cond.op === 'none') c.rsel.add('none');
           }
           const row = (v, label) => `<div class="item" data-act="rt-toggle" data-v="${v}"><span class="ck ${c.rsel.has(v) ? 'on' : ''}">${c.rsel.has(v) ? '✓' : ''}</span>${label}</div>`;
-          html = head() + [5, 4, 3, 2, 1].map((n) => row(String(n), `<span style="color:#fc3d49;letter-spacing:1px">${'★'.repeat(n)}</span><span style="color:rgba(var(--mn-ink),.18);letter-spacing:1px">${'★'.repeat(5 - n)}</span>`)).join('') +
+          html = head() + [5, 4, 3, 2, 1].map((n) => row(String(n), `<span style="color:#e5a50a;letter-spacing:1px">${'★'.repeat(n)}</span><span style="color:rgba(var(--mn-ink),.18);letter-spacing:1px">${'★'.repeat(5 - n)}</span>`)).join('') +
             row('none', '<span class="muted">未评分</span>') +
             `<div class="sep"></div><div style="display:flex;gap:4px;flex-wrap:wrap;padding:4px 6px"><span class="chip2" data-act="rt-preset" data-v="4">4 星及以上</span><span class="chip2" data-act="rt-preset" data-v="3">3 星及以上</span><span class="chip2" data-act="rt-preset" data-v="rated">已评分</span></div>
 `;
@@ -2424,19 +2704,21 @@
         const infoBusy = Sync.wiki.running || Sync.memory.running || Sync._comments, infoLeft = Sync.wiki.running ? Sync.wiki.left : Sync.memory.left;
         const updState = infoBusy ? `更新中${infoLeft ? ` · 剩 ${infoLeft} 首` : ''}` : updAt ? `${fmtAgo(updAt)}更新` : '还没更新过';
         html = (here ? `<div class="syncrow"><div><b>${esc(here.name)}</b><div class="muted">${here.trackIds.length} 首 · ${updState}</div></div>
-            <button class="btn" data-act="update-here" ${infoBusy ? 'disabled' : ''} title="语种、BPM、曲风、歌词、第一次听、播放次数、评论数，以及图谱">更新</button></div>` : '') +
+            <button class="btn" data-act="update-here" ${Sync.updating ? 'disabled' : ''} title="语种、BPM、曲风、歌词、第一次听、播放次数、评论数，以及图谱">更新</button></div>` : '') +
           (isMaster || !here ? `<div class="syncrow"><div><b>所有歌单</b><div class="muted">${Sync.running ? `正在${esc(Sync.stage)} ${esc(Sync.detail)}` : `${ago}同步 · ${st.library ?? '–'} 首`}</div>
-            ${Sync.error ? `<div style="color:#c43c3c;font-size:12px">上次出错：${esc(Sync.error)}</div>` : ''}</div>
+            ${Sync.error ? `<div style="color:var(--mn-danger);font-size:12px">上次出错：${esc(Sync.error)}</div>` : ''}</div>
             <button class="btn" data-act="sync-now" ${Sync.running ? 'disabled' : ''}>同步</button></div>
           <div class="sep"></div>
           ${Removal.pending.length ? await Pop.pendingHTML() : ''}
           ${await Pop.logHTML()}
-          <div class="item" data-act="open-backup" title="整个曲库的表格备份，修改后自动更新">打开备份<span class="muted" style="margin-left:auto;font-size:12px">${bk.exported_at ? fmtAgo(bk.exported_at) + '更新' : ''}</span></div>` :
+          <div class="item" data-act="open-backup" title="数据库、表格备份和每日快照都在这里">打开数据文件夹<span class="muted" style="margin-left:auto;font-size:12px">${bk.exported_at ? fmtAgo(bk.exported_at) + '更新' : ''}</span></div>` :
           `<div class="sep"></div><div class="item" data-act="open-master">打开「全部歌曲」<span class="muted" style="margin-left:auto;font-size:12px">同步、备份</span></div>`) +
           `<div class="pft">Music Atlas v${VERSION}</div>`;
       }
       if (c.kind === 'cond')   // every condition page ends with 应用 (changes already apply as you go; this takes you back)
         html += `<div class="pfoot"><button class="btn primary" data-act="cond-ok">应用</button></div>`;
+      else if (c.kind === 'filters' && c.wide)   // the list of conditions too (not before there is one): everything already applies, 应用 just closes it
+        html += `<div class="pfoot"><button class="btn primary" data-act="filters-ok">应用</button></div>`;
       const wrap = overlay().querySelector('.pops');
       if (IME.on) { clearTimeout(Pop._imeR); Pop._imeR = setTimeout(() => Pop.render(), 200); return; }   // never swap the box mid-word
       // whatever is in the box right now wins over the value this render started from (keys typed while it was busy)
@@ -2447,7 +2729,7 @@
       const old = wrap.firstElementChild, keep = [];
       if (old && Pop._lastKind === c.kind) for (const e of [old, ...old.querySelectorAll('*')]) if (e.scrollTop > 0) keep.push([e === old ? null : e.className, e.scrollTop]);
       Pop._lastKind = c.kind;
-      wrap.innerHTML = `<div class="pop ${c.wide ? 'wide' : ''} ${c.cls || ''} ${c.graph ? (Graph.dark ? 'dk' : 'lt') : ''}">${html}</div>`;
+      wrap.innerHTML = `<div class="pop ${c.wide ? 'wide' : ''} ${c.cls || ''} ${c.graph ? (Graph.dark ? 'dk' : 'lt') : ''} ${old ? '' : 'in'}">${html}</div>`;
       const el = wrap.firstElementChild;
       Pop.place(el);
       for (const [cls, top] of keep) {
@@ -2470,7 +2752,7 @@
       const names = await rpc('song_names', { ids: ids.slice(0, 12) });
       const where = await rpc('source_playlists_of', { ids: ids.slice(0, 12), master_id: Sync.masterId });
       return `<div class="box" style="background:rgba(224,62,62,.06);border-radius:8px;margin:2px 0 6px">
-        <b style="color:#c43c3c">从全部歌曲中删除了 ${ids.length} 首</b>
+        <b style="color:var(--mn-danger)">从全部歌曲中删除了 ${ids.length} 首</b>
         <div class="muted" style="font-size:12px;margin:2px 0 6px">确认后，将从所在的全部歌单中移除（「我喜欢」中的歌将取消喜欢）</div>
         <div style="font-size:12px;line-height:1.7;max-height:150px;overflow:auto">${ids.slice(0, 12).map((id) => `${esc((names[id] || {}).name || id)} <span class="muted">· ${(where[id] || []).map((p) => esc(p.name)).join('、') || '不在其他歌单中'}</span>`).join('<br>')}${ids.length > 12 ? `<br><span class="muted">……另有 ${ids.length - 12} 首</span>` : ''}</div>
         <div style="display:flex;gap:6px;margin-top:8px"><button class="btn primary" data-act="rm-confirm">全部删除</button><button class="btn" data-act="rm-restore">放回全部歌曲</button></div></div>`;
@@ -2540,6 +2822,8 @@
           cond.labels = [any ? '有数据' : rangeLabel(lo, hi, dm)];
           if (lo === '' && hi === '' && !any) Filter.get(p.id).conds = Filter.get(p.id).conds.filter((x) => x !== cond);
           await Pop.done(p.id);
+        } else if (act === 'filters-ok') {
+          Pop.close();
         } else if (act === 'cond-ok') {
           await Pop.done(Pop.target().id);
         } else if (act === 'rt-toggle' || act === 'rt-preset') {
@@ -2699,10 +2983,10 @@
         }
         else if (act === 'memory-now') {
           const n = await rpc('mark_all_memory');
-          Pop.close(); toast(`正在更新 ${n} 首，约需 ${Math.max(1, Math.round(n * 0.65 / 60))} 分钟`);
+          Pop.close(); toast(`正在更新 ${n} 首，${Sync.eta(n)}`);
           if (Sync.wiki.running) return; Sync.runWiki();   // new songs first (language, BPM, lyrics…), then everything else
         }
-        else if (act === 'open-backup') { Pop.close(); await rpc('open_backup_folder'); }
+        else if (act === 'open-backup') { Pop.close(); await rpc('open_data_folder').catch(() => rpc('open_backup_folder')); }
       } catch (err) { toast(err.message); }
     },
 
@@ -2901,9 +3185,14 @@
     .bar .sp { flex: 1; }
     .bar .tl { display: inline-flex; gap: 2px; margin-left: 6px; padding-left: 8px; border-left: 1px solid rgba(var(--mn-ink),.1); }
     .bar .tl .btn { color: rgba(var(--mn-ink),.75); }
+    .bar .tl .btn.ic { position: relative; width: 30px; padding: 0; justify-content: center; }
+    .bar .tl .btn.ic svg { opacity: .85; }
+    .bar .tl .btn.ic[data-act=tl-play] { color: #fc3d49; }
+    .bar .tl .btn.ic[data-tip]:hover::after { content: attr(data-tip); position: absolute; left: 50%; top: calc(100% + 4px); transform: translateX(-50%);
+      white-space: nowrap; font-size: 12px; line-height: 1; padding: 6px 8px; border-radius: 6px; background: rgba(20,20,24,.88); color: #fff; pointer-events: none; z-index: 20; }
     .bar .count { font-size: 12px; color: rgba(var(--mn-ink),.55); padding: 0 6px; }
     .bar .count b { color: rgb(var(--mn-ink)); }
-    .bar .dot { width: 7px; height: 7px; border-radius: 50%; background: #0f7b6c; display: inline-block; }
+    .bar .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mn-ok); display: inline-block; }
     .bar .status:empty { display: none; }
     .bar .pill:has(.status:empty) { padding: 0 9px; }
     .bar .dot.busy { background: #e5a50a; animation: mn-pulse 1s infinite alternate; }
@@ -3065,7 +3354,7 @@
       }
       if (Bar.pid !== pl.id) { Bar.pid = pl.id; Bar.render(); }
       Bar.stick(host);
-      if (!pl.pseudo) Search.ensure(flow, pl);
+      if (!pl.pseudo || pl.id === 'album') Search.ensure(flow, pl);
     },
     // the bar and the table header stay at the top while the list scrolls
     // follow the list's scroll container, for the back-to-top button
@@ -3115,7 +3404,7 @@
         <button class="btn" data-act="add"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4h11M4.5 8h7M6.5 12h3"/></svg> 筛选${shown.length ? ` · ${shown.length}` : ''}</button>
         ${active && (shown.length || Filter.q(pl.id)) ? `<span class="count">${shown.length > 1 && st.match === 'any' ? '任一 · ' : ''}<b>${st.count ?? '…'}</b> / ${pl.trackIds.length} 首</span>` : ''}
         ${chips}
-        ${active && st.count ? `<span class="tl"><button class="btn" data-act="tl" data-v="new" title="以筛选结果新建歌单"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg> 新建歌单</button><button class="btn" data-act="tl" data-v="add" title="把筛选结果加入已有歌单"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2.5 4h8M2.5 8h8M2.5 12h5M12 9.5v5M9.5 12h5"/></svg> 加入歌单</button></span>` : ''}
+        ${active && (shown.length || Filter.q(pl.id)) && st.count ? `<span class="tl"><button class="btn ic" data-act="tl-play" data-tip="播放这 ${st.count} 首（替换播放列表）" aria-label="播放这 ${st.count} 首"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3.2v9.6L12.6 8z" fill="currentColor" stroke="none"/></svg></button><button class="btn ic" data-act="tl-queue" data-tip="加入播放列表" aria-label="加入播放列表"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h11M2.5 8h11M2.5 12h7"/><path d="M12.5 10.5l1.8 1.5-1.8 1.5"/></svg></button><button class="btn ic" data-act="tl" data-v="new" data-tip="新建歌单" aria-label="新建歌单"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10M3 8h10"/></svg></button><button class="btn ic" data-act="tl" data-v="add" data-tip="加入歌单" aria-label="加入歌单"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4h8M2.5 8h8M2.5 12h5M12 9.5v5M9.5 12h5"/></svg></button></span>` : ''}
         <span class="sp"></span>
         <button class="btn pill" data-act="sync" title="同步与备份"><span class="dot"></span><span class="status"></span></button>`;
       Bar.root.querySelector('.bar [data-act=sync]').classList.toggle('quiet', true);
@@ -3129,6 +3418,13 @@
       const act = t.dataset.act;
       const st = Filter.get(pl.id);
       if (['add', 'cols', 'sync'].includes(act) && Pop.cur && Pop.cur._from === act && !Pop.cur.graph) { Pop.close(); return; }
+      if (act === 'tl-play' || act === 'tl-queue') {
+        Pop.close();
+        const ids = (Filter.applied[pl.id] || []).map((x) => String(x.id));
+        if (!ids.length) { toast('没有可播放的歌'); return; }
+        if (act === 'tl-play') playShown(ids, pl.id); else queueSongs(ids, `筛选出的 ${ids.length} 首歌`);
+        return;
+      }
       if (act === 'tl') {
         const from = 'tl-' + t.dataset.v;
         if (Pop.cur && Pop.cur._from === from) { Pop.close(); return; }
@@ -3173,7 +3469,7 @@
       }
       dot.className = 'dot ' + cls;
       s.textContent = text;
-      (s.parentElement || s).title = fresh ? '今日已更新' : '';
+      (s.parentElement || s).title = fresh ? '今日已更新' : cls === 'err' && Sync.error && !Removal.pending.length ? '同步出错：' + Sync.error + '（几分钟后会自动重试）' : '';
     },
     fresh: null,
     async checkFresh() {
@@ -3190,8 +3486,8 @@
 
   // ---------------------------------------------------------------- song drawer
   const DRAWER_CSS = `
-    .drawer { position: fixed; top: 0; right: 0; bottom: var(--mn-player, 0px); width: 400px; z-index: 2147483100; background: var(--mn-surface); color: rgb(var(--mn-ink));
-      box-shadow: -10px 0 40px rgba(15,15,15,.14); transform: translateX(105%); transition: transform .28s cubic-bezier(.22,.8,.24,1); display: flex; flex-direction: column; overflow: hidden; }
+    .drawer { --mn-surface: var(--mn-pop); position: fixed; top: 0; right: 0; bottom: var(--mn-player, 0px); width: 400px; z-index: 2147483100; background: var(--mn-surface); color: rgb(var(--mn-ink));
+      box-shadow: -1px 0 0 var(--mn-ring), -10px 0 40px var(--mn-shade); transform: translateX(105%); transition: transform .28s cubic-bezier(.22,.8,.24,1); display: flex; flex-direction: column; overflow: hidden; }
     .drawer.open { transform: none; }
     /* header: the song's cover, blurred, like NetEase's song page */
     .drawer .hd { position: relative; padding: 22px 20px 18px; color: #fff; flex: none; overflow: hidden; background: #3a3f4b; }
@@ -3225,7 +3521,7 @@
     .drawer .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
     .drawer .tile { background: rgba(var(--mn-ink),.04); border-radius: 10px; padding: 8px 12px; min-width: 0; }
     .drawer .tile.w { grid-column: span 2; }
-    .drawer .tile .k { font-size: 11px; color: rgba(var(--mn-ink),.45); margin-bottom: 3px; }
+    .drawer .tile .k { font-size: 11px; color: rgba(var(--mn-ink),.55); margin-bottom: 3px; }
     .drawer .tile .k .ed { color: #fc3d49; }
     .drawer .tile .v { font-size: 14px; line-height: 1.6; }
     .drawer .tile .v .muted { font-size: 13px; }
@@ -3239,15 +3535,19 @@
     .drawer .props .v, .drawer .artv { position: relative; }
     .drawer .artv { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
     .drawer .pchoices { position: absolute; left: 0; top: calc(100% + 4px); z-index: 20; min-width: 200px; max-width: 100%; max-height: 220px; overflow: auto;
-      padding: 4px; border-radius: 10px; background: var(--mn-surface); box-shadow: 0 8px 28px rgba(0,0,0,.18), 0 0 0 1px rgba(var(--mn-ink),.07); }
+      padding: 4px; border-radius: 10px; background: var(--mn-surface); box-shadow: 0 8px 28px var(--mn-shade), 0 0 0 1px var(--mn-ring); }
     .drawer .pch { display: block; padding: 6px 10px; border-radius: 6px; font-size: 13px; color: rgb(var(--mn-ink)); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .drawer .pch:hover { background: rgba(var(--mn-ink),.07); }
     .drawer .pill { display: inline-flex; align-items: center; gap: 2px; height: 26px; padding: 0 6px 0 11px; margin: 0 6px 6px 0; border-radius: 13px;
-      background: rgba(252,61,73,.08); color: #e5323e; font-size: 12px; }
+      background: rgba(252,61,73,.08); color: var(--mn-accent-ink); font-size: 12px; }
     .drawer .pill .x { cursor: pointer; padding: 0 4px; opacity: .5; } .pill .x:hover { opacity: 1; }
     .drawer .addin { border: none !important; background: rgba(var(--mn-ink),.05) !important; border-radius: 13px !important; height: 26px; padding: 0 12px !important; font-size: 12px !important; width: 140px !important; }
     .drawer .addin:focus { background: var(--mn-surface) !important; box-shadow: 0 0 0 1px rgba(252,61,73,.4) !important; width: 200px !important; }
     .drawer textarea.note { border: none !important; background: rgba(var(--mn-ink),.04) !important; border-radius: 10px !important; padding: 10px 12px !important; min-height: 64px; line-height: 1.6; resize: vertical; }
+    .drawer .nt + .nt { margin-top: 10px; }
+    .drawer .ntime { font-size: 11px; color: rgba(var(--mn-ink),.45); margin: 0 0 4px 2px; }
+    .drawer .addnote { margin-top: 8px; border: none; background: none; padding: 4px 2px; font-size: 12px; color: rgba(var(--mn-ink),.55); cursor: pointer; }
+    .drawer .addnote:hover { color: rgb(var(--mn-ink)); }
     .drawer textarea.note:focus { background: var(--mn-surface) !important; box-shadow: 0 0 0 1px rgba(252,61,73,.35) !important; }
     .drawer .wide { width: 100%; border: none !important; background: rgba(var(--mn-ink),.05) !important; border-radius: 16px !important; height: 32px; padding: 0 14px !important; font-size: 12px !important; margin-top: 6px; }
     .drawer .wide:focus { background: var(--mn-surface) !important; box-shadow: 0 0 0 1px rgba(252,61,73,.4) !important; }
@@ -3259,9 +3559,17 @@
     .drawer .list .it .x { opacity: 0; width: 24px; height: 24px; border-radius: 12px; display: inline-flex; align-items: center; justify-content: center; color: rgba(var(--mn-ink),.5); flex: none; }
     .drawer .list .it:hover .x { opacity: 1; } .list .it .x:hover { background: rgba(var(--mn-ink),.08); color: rgb(var(--mn-ink)); }
     .drawer .list .it .pos { font-size: 11px; color: rgba(var(--mn-ink),.4); flex: none; }
-    .drawer .saved { font-size: 11px; color: #0f7b6c; font-weight: 400; }
+    /* under a note: 保存 while there is something to save, then a quiet tick that fades away */
+    .drawer .nfoot { display: flex; align-items: center; justify-content: flex-end; height: 0; opacity: 0; overflow: hidden; transition: height .18s ease, opacity .18s ease; }
+    .drawer .nt.dirty .nfoot, .drawer .nt.done .nfoot { height: 36px; opacity: 1; }
+    .drawer .nsave { display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 14px; border: none; border-radius: 13px; font-size: 12px; line-height: 1; cursor: pointer;
+      background: #fc3d49; color: #fff; transition: background .18s ease, color .18s ease; }
+    .drawer .nsave:hover { background: #e8333f; }
+    .drawer .nsave svg { display: none; }
+    .drawer .nt:not(.dirty) .nsave { background: rgba(var(--mn-ink),.06); color: rgba(var(--mn-ink),.6); pointer-events: none; }
+    .drawer .nt:not(.dirty) .nsave svg { display: block; }
     .drawer .hint { font-size: 11px; color: rgba(var(--mn-ink),.45); margin-top: 6px; line-height: 1.6; }
-    .drawer .badge { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: rgba(252,61,73,.08); color: #e5323e; margin-left: 6px; }
+    .drawer .badge { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: rgba(252,61,73,.08); color: var(--mn-accent-ink); margin-left: 6px; }
     .drawer .pprops { align-items: center; }
     .drawer .inl { border: none !important; background: rgba(var(--mn-ink),.05) !important; padding: 0 10px !important; height: 26px; border-radius: 13px !important; width: auto !important; min-width: 80px; font-size: 12px !important; }
     .drawer .inl:focus { background: var(--mn-surface) !important; box-shadow: 0 0 0 1px rgba(252,61,73,.4) !important; }
@@ -3269,11 +3577,11 @@
     .drawer .sugg .m { white-space: normal !important; }
     .drawer .sugg .kb { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: rgba(var(--mn-ink),.55); margin-right: 8px; }
     .drawer .sugg .kb i { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
-    .drawer .sugg .kb b { color: #e5323e; font-weight: 600; }
+    .drawer .sugg .kb b { color: var(--mn-accent-ink); font-weight: 600; }
     .drawer .sugg .x { opacity: 0 !important; }
     .drawer .sugg .it:hover .x { opacity: .6 !important; }
     .drawer .sugg .x.add { opacity: 1 !important; color: #fc3d49; font-size: 16px; }
-    .drawer .sugg .x.add:hover { background: rgba(252,61,73,.1) !important; color: #e5323e !important; }
+    .drawer .sugg .x.add:hover { background: rgba(252,61,73,.1) !important; color: var(--mn-accent-ink) !important; }
     .drawer .lyr { font-size: 13px; line-height: 1.8; background: rgba(var(--mn-ink),.04); border-radius: 10px; padding: 8px 12px; }
     .drawer select { font: inherit; font-size: 12px; border: none; border-radius: 12px; padding: 2px 8px; background: rgba(var(--mn-ink),.06); }
   `;
@@ -3307,7 +3615,9 @@
       Graph.positionCard();
       setTimeout(() => document.addEventListener('mousedown', Drawer.outside, true), 0);
     },
-    close() { Drawer.el().classList.remove('open'); document.removeEventListener('mousedown', Drawer.outside, true); Graph.positionCard(); },
+    close() {
+      for (const t of Drawer.el().querySelectorAll('.nt.dirty textarea')) Drawer.saveNote(t);   // Esc leaves the box without a blur
+      Drawer.el().classList.remove('open'); document.removeEventListener('mousedown', Drawer.outside, true); Graph.positionCard(); },
     outside(e) {
       const path = e.composedPath();
       if (path.includes(ovRoot.host)) return;
@@ -3323,6 +3633,7 @@
     // a tags property: clicking into its input lists the values used before; typing narrows them down
     onInput(e) {
       const t = e.target;
+      if (t.dataset && t.dataset.in === 'note') { Drawer.noteState(t, Drawer.noteChanged(t) ? 'dirty' : ''); return; }
       if (!t.dataset || (t.dataset.pin !== 'tags' && t.dataset.pin !== 'art')) return;
       const box = Drawer.el().querySelector(`.pchoices[data-for="${t.dataset.pid}"]`);
       if (!box) return;
@@ -3382,18 +3693,18 @@
       const link = (field, v, label) => `<span class="tagv" data-act="filter" data-f="${field}" data-v="${esc(v)}" data-l="${esc(label || v)}" title="在当前歌单筛选">${esc(label || v)}</span>`;
       const none = '<span class="muted">未知</span>';
       const tile = (k, v, wide) => `<div class="tile ${wide ? 'w' : ''}"><div class="k">${k}</div><div class="v">${v}</div></div>`;
-      const cover = s.cover_url ? coverUrl(s.cover_url, 300) : '';
+      const cover = s.cover_url || '', now = cover && (Covers.entry(cover, 300).src || Covers.entry(cover, Covers.S).src);
       const songRow = (x, extra) => `<div class="it" data-act="jump" data-id="${x.id}">
-          ${x.cover ? `<img class="cvs" src="${esc(coverUrl(x.cover, 80))}">` : '<span class="ph"></span>'}
+          ${x.cover ? Covers.html(x.cover, Covers.S, 'cvs') : '<span class="ph"></span>'}
           <span class="m">${esc(x.name || x.id)}<span class="a">${esc(x.artists || '')}</span></span>${extra || ''}</div>`;
       const pls = s.playlists.filter((p) => !p.is_master).map((p) => `<div class="it" data-act="jump-in" data-pl="${p.playlist_id}"><span class="m">${esc((p.name || p.playlist_id).replace(/\+/g, ' '))}</span><span class="pos">第 ${p.position + 1} 首</span></div>`).join('')
         || '<div class="muted" style="font-size:12px">无</div>';
       Drawer.el().innerHTML = `
         <div class="hd">
-          ${cover ? `<div class="bg" style="background-image:url('${esc(cover)}')"></div>` : ''}
+          ${cover ? `<div class="bg"${now ? ` style="background-image:url('${esc(now)}')"` : ''}></div>` : ''}
           <button class="close" data-act="close" title="关闭">✕</button>
           <div class="top">
-            ${cover ? `<img class="cv" src="${esc(cover)}">` : '<span class="cv"></span>'}
+            ${cover ? Covers.html(cover, 300, 'cv') : '<span class="cv"></span>'}
             <div style="min-width:0;flex:1;padding-right:20px"><h2>${esc(s.name || s.id)}</h2>
               <div class="sub">${artists.map((a) => `<span class="lnk" data-act="filter" data-f="artist" data-v="${esc(a)}" title="筛选这位歌手">${esc(a)}</span>`).join(' / ')}</div>
               ${s.album ? `<div class="al">专辑：<span class="lnk" data-act="filter" data-f="album" data-v="${esc(s.album)}" title="筛选这张专辑">${esc(s.album)}</span></div>` : ''}
@@ -3412,12 +3723,13 @@
             ${tile('累计播放', s.play_count != null ? `${s.play_count} 次` : none)}
             ${tile('评论数', s.comment_count != null ? `<span title="${s.comment_count}">${fmtCount(s.comment_count)}</span>` : none)}
             ${tile('第一次听', s.first_listen ? fmtDay(s.first_listen) : none)}
+            ${tile('收藏时间', s.fav ? fmtDay(s.fav) : none)}
             ${tile('曲风' + mark('user_genres'), (s.genre_list || []).length ? s.genre_list.map((g) => link('genre', g)).join('') : none)}
             ${(s.rectag_list || []).length ? tile('推荐标签', s.rectag_list.map((g) => link('rectag', g)).join(''), true) : ''}
           </div>`}</div>
           ${Drawer.propsHTML(s)}
-          <div class="sec"><div class="st"><h3>备注</h3><span class="saved" style="display:none">已保存</span></div>
-            <textarea class="note" data-in="note" placeholder="听感、场景、记忆……">${esc(s.note || '')}</textarea></div>
+          <div class="sec"><div class="st"><h3>备注</h3></div>
+            ${Drawer.notesHTML(s)}</div>
           ${Drawer.lyricHits && Drawer.lyricHits.length ? `<div class="sec"><div class="st"><h3>歌词匹配</h3></div><div class="lyr">${Drawer.lyricHits.map((l) => esc(l)).join('<br>')}</div></div>` : ''}
           ${Drawer.relPropsHTML(s)}
           <div class="sec"><div class="st"><h3>可能相关</h3></div>
@@ -3459,7 +3771,7 @@
         : '';
       const tgtName = (relProps.find((p) => 'prop:' + p.id === Drawer.suggTarget) || {}).name || '';
       box.innerHTML = list.length ? picker + list.map((x) => `<div class="it sg" data-act="jump" data-id="${x.id}">
-          ${x.cover ? `<img class="cvs" src="${esc(coverUrl(x.cover, 80))}">` : '<span class="ph"></span>'}
+          ${x.cover ? Covers.html(x.cover, Covers.S, 'cvs') : '<span class="ph"></span>'}
           <span class="m">${esc(x.name)} <span class="muted" style="font-size:11px">${esc(x.artists || '')}</span><span class="a">
             ${x.kinds.map((k) => `<span class="kb" title="${esc(k.info || '')}"><i style="background:${edgeStyle(k.kind).color}"></i>${edgeStyle(k.kind).label}${k.kind === 'feel' && k.score != null ? ` <b>${Math.round(k.score * 100)}%</b>` : k.kind === 'similar' && k.score != null ? ` <b>第${Math.round((1 - k.score) * 25) + 1}位</b>` : ''}</span>`).join('')}</span></span>
           ${Drawer.suggTarget ? `<span class="x add" data-act="sugg-add" data-id="${x.id}" title="加入「${esc(tgtName)}」">＋</span>` : ''}<span class="x" data-act="sugg-dismiss" data-id="${x.id}" title="不再推荐">✕</span></div>`).join('')
@@ -3521,7 +3833,9 @@
           await rpc('set_prop', { song: Drawer.ref, prop_id: t.dataset.pid, value: cur }); await Drawer.reload();
         } else if (act === 'prel-rm') {
           e.stopPropagation(); await rpc('remove_prop_link', { prop_id: t.dataset.pid, a: s.id, b: t.dataset.id }); await Drawer.reload(); Cols.refresh([t.dataset.id]);
-        } else if (act === 'prel-add') {
+        } else if (act === 'add-note') { Drawer.addNoteBox(); }
+        else if (act === 'save-note') { await Drawer.saveNote(t.closest('.nt').querySelector('textarea')); }
+        else if (act === 'prel-add') {
           await rpc('add_prop_link', { prop_id: t.dataset.pid, a: s.id, b: t.dataset.id, song: Drawer.ref }); await Drawer.reload(); Cols.refresh([t.dataset.id]);
         }
         else if (act === 'art-rm') Drawer.setArtists('rm', [t.dataset.v]);
@@ -3632,14 +3946,73 @@
         if (how === 'add') { const i = Drawer.el().querySelector('[data-pin=art]'); if (i) i.focus(); }
       } catch (er) { toast(er.message); }
     },
+    // notes: one or more, each stamped with when it was written (and last changed)
+    noteTime(n) {
+      if (!n.created_at) return '';
+      const t = (sec) => { const d = new Date(sec * 1000); return `${fmtDay(d.getTime())} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+      return t(n.created_at) + (n.updated_at && n.updated_at - n.created_at > 60 ? ` · 改于 ${t(n.updated_at)}` : '');
+    },
+    TICK: '<svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 6.4 5 8.8 9.5 3.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    // dirty: text not saved yet · done: just saved
+    noteState(el, state) {
+      const nt = el.closest('.nt'); if (!nt) return;
+      clearTimeout(nt._t);
+      nt.classList.toggle('dirty', state === 'dirty'); nt.classList.toggle('done', state === 'done');
+      if (state) nt.querySelector('.nsave span').textContent = state === 'done' ? '已保存' : '保存';
+      if (state === 'done') nt._t = setTimeout(() => nt.classList.remove('done'), 1800);
+    },
+    noteChanged(el) {
+      const old = ((Drawer.song && Drawer.song.notes) || []).find((n) => String(n.id) === el.dataset.nid);
+      return (el.value || '').trim() !== (old ? old.text : '');
+    },
+    noteBox(n) {
+      return `<div class="nt">${n && n.created_at ? `<div class="ntime">${Drawer.noteTime(n)}</div>` : ''}
+        <textarea class="note" data-in="note" data-nid="${n ? n.id : 'new'}" placeholder="听感、场景、记忆……">${esc(n ? n.text : '')}</textarea>
+        <div class="nfoot"><button class="nsave" data-act="save-note" title="⌘↩ 也可以保存">${Drawer.TICK}<span>保存</span></button></div></div>`;
+    },
+    notesHTML(s) {
+      const notes = s.notes || [];
+      if (!notes.length) return Drawer.noteBox(null);
+      return notes.map((n) => Drawer.noteBox(n)).join('') + `<button class="addnote" data-act="add-note">＋ 再写一段</button>`;
+    },
     async saveNote(el) {
-      if (!Drawer.song || (el.value || '') === (Drawer.song.note || '')) return;
+      if (!Drawer.song) return;
+      if (el._busy) { el._again = true; return; }   // one save at a time per box (blur and ⌘↩ can both fire)
+      el._busy = true;
+      try { await Drawer._saveNote(el); } finally { el._busy = false; }
+      if (el._again) { el._again = false; await Drawer.saveNote(el); }
+    },
+    async _saveNote(el) {
+      const nid = el.dataset.nid, v = (el.value || '').trim();
+      const notes = Drawer.song.notes || (Drawer.song.notes = []);
+      const old = notes.find((n) => String(n.id) === nid);
+      if (nid === 'new' ? !v : v === (old ? old.text : '')) return;
       try {
-        await rpc('set_note', { song: Drawer.ref, note: el.value });
-        Drawer.song.note = el.value;
-        const s = Drawer.el().querySelector('.saved'); if (s) { s.style.display = 'inline'; setTimeout(() => { s.style.display = 'none'; }, 1500); }
+        if (nid === 'new') {
+          const n = await rpc('add_note', { song: Drawer.ref, text: v });
+          if (!n) return;
+          notes.push(n); el.dataset.nid = String(n.id);
+          el.insertAdjacentHTML('beforebegin', `<div class="ntime">${Drawer.noteTime(n)}</div>`);
+          const box = el.closest('.sec'); if (box && !box.querySelector('.addnote')) box.insertAdjacentHTML('beforeend', `<button class="addnote" data-act="add-note">＋ 再写一段</button>`);
+        } else {
+          Drawer.song.notes = (await rpc('edit_note', { id: nid, text: v })) || [];
+          const n = Drawer.song.notes.find((x) => String(x.id) === nid);
+          const tm = el.parentElement.querySelector('.ntime');
+          if (!n) { if (document.activeElement !== el) el.parentElement.remove(); }   // emptied: that note is gone
+          else if (tm) tm.textContent = Drawer.noteTime(n);
+        }
+        Drawer.song.note = (Drawer.song.notes || []).map((n) => n.text).join('\n\n');
+        Drawer.noteState(el, (el.value || '').trim() === v ? 'done' : 'dirty');   // typed on while saving: still something to save
         Cols.refresh([Drawer.song.id]);
       } catch (err) { toast(err.message); }
+    },
+    addNoteBox() {
+      const btn = Drawer.el().querySelector('.addnote');
+      if (!btn) return;
+      const empty = Drawer.el().querySelector('[data-in=note][data-nid=new]');
+      if (empty) { empty.focus(); return; }
+      btn.insertAdjacentHTML('beforebegin', Drawer.noteBox(null));
+      const t = Drawer.el().querySelector('[data-in=note][data-nid=new]'); if (t) t.focus();
     },
   };
   api.Drawer = Drawer;
@@ -3657,6 +4030,7 @@
     .graph .gdim { position: absolute; inset: 0; background: rgba(12,14,20,.5); opacity: 0; transition: opacity .6s ease; pointer-events: none; }
     .graph.dark .gdim { opacity: 1; }
     .graph canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; }
+    .graph canvas.gtw { pointer-events: none; }
     .graph canvas.drag { cursor: grabbing; } .graph canvas.hover { cursor: pointer; }
     .graph .gbar { transition: right .3s cubic-bezier(.22,.8,.24,1); position: absolute; top: 14px; left: 20px; right: 20px; display: flex; gap: 12px; align-items: center; pointer-events: none; z-index: 3; }
     .graph .gbar > * { pointer-events: auto; }
@@ -3728,11 +4102,11 @@
     .graph .gpa.gfoot { margin: 6px 0 0; padding: 10px 6px 2px; border-top: 1px solid rgba(var(--mn-ink),.08); flex: none; }
     .graph.dark .gpa.gfoot { border-top-color: rgba(255,255,255,.12); }
     .graph .gfilters { display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; max-width: 40vw; }
-    .graph .gfc { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 6px 0 12px; border-radius: 16px; background: rgba(252,61,73,.1); color: #e5323e; font-size: 12px; cursor: pointer; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+    .graph .gfc { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 6px 0 12px; border-radius: 16px; background: rgba(252,61,73,.1); color: var(--mn-accent-ink); font-size: 12px; cursor: pointer; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
     .graph .gfc b { font-weight: 600; } .graph .gfc .x { padding: 0 6px; opacity: .55; } .graph .gfc .x:hover { opacity: 1; }
     .graph .gfm { height: 32px; display: inline-flex; align-items: center; padding: 0 12px; border-radius: 16px; font-size: 12px; cursor: pointer; background: rgba(var(--mn-ink),.06); white-space: nowrap; }
     .graph.dark .gfm { background: rgba(255,255,255,.14); }
-    .graph .gdd.gfon { background: rgba(252,61,73,.12); color: #e5323e; }
+    .graph .gdd.gfon { background: rgba(252,61,73,.12); color: var(--mn-accent-ink); }
     .graph.dark .gdd.gfon { background: rgba(255,255,255,.24); color: #fff; }
     .graph .gddm .glg { border-top: 1px solid rgba(var(--mn-ink),.08); margin: 4px 6px 0; padding: 8px 4px 4px; font-size: 12px; display: grid; gap: 5px; max-height: 240px; overflow: auto; }
     .graph.dark .gddm .glg { border-top-color: rgba(255,255,255,.12); }
@@ -3799,7 +4173,7 @@
     .graph .gcard .acts .btn:hover { background: rgba(var(--mn-ink),.12); }
     .graph .gcard .acts .btn.primary { background: #fc3d49; color: #fff; }
     .graph .gcard .acts .btn.primary:hover { background: #e8333f; }
-    .graph .gcard .acts .btn.on { background: rgba(252,61,73,.12); color: #e5323e; }
+    .graph .gcard .acts .btn.on { background: rgba(252,61,73,.12); color: var(--mn-accent-ink); }
     .graph .gpanel .lbl b { color: #283248; } .graph.dark .gpanel .lbl b { color: #fff; }
     .graph .gpanel input[type=range] { width: 220px; accent-color: #fc3d49; }
     .graph .gpanel.rel { width: 340px; max-width: 340px; top: 92px; bottom: calc(20px + var(--mn-player, 0px)); display: flex; flex-direction: column; background: var(--mn-glass);
@@ -3858,7 +4232,7 @@
     .graph { transition: transform .42s cubic-bezier(.32,.72,0,1); will-change: transform; }
     .graph.entering, .graph.leaving { transform: translateY(100%); }
     .graph.leaving { display: block; pointer-events: none; }
-    .graph:not(.dark) { --mn-glass: rgba(255,255,255,.55); background: linear-gradient(170deg, #f6f8fd 0%, #eef2f9 55%, #e6ecf6 100%); }
+    .graph:not(.dark) { --mn-accent-ink: #e5323e; --mn-glass: rgba(255,255,255,.55); background: linear-gradient(170deg, #f6f8fd 0%, #eef2f9 55%, #e6ecf6 100%); }
     .graph.dark { --mn-ink: 255,255,255; --mn-surface: rgba(255,255,255,.14); --mn-glass: rgba(255,255,255,.12); color: #fff; }
     .graph.dark:not(.day) { background: radial-gradient(90% 70% at 75% 15%, rgba(52,70,150,.55) 0%, rgba(52,70,150,0) 60%), linear-gradient(170deg, #0d1d4a 0%, #0a1638 40%, #071029 70%, #040915 100%); }
     .graph.dark.day { background: #2a2f3d; }
@@ -3987,7 +4361,7 @@
         g = document.createElement('div');
         g.className = 'graph';
         Graph.dark = false;
-        g.innerHTML = `<div class="gbg"></div><div class="gbg"></div><div class="gdim"></div><canvas></canvas>
+        g.innerHTML = `<div class="gbg"></div><div class="gbg"></div><div class="gdim"></div><canvas></canvas><canvas class="gtw"></canvas>
           <button class="gclose" data-gact="close" title="收起图谱（Esc）"><svg width="16" height="16" viewBox="0 0 16 16"><path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           <button class="ghandle" data-gact="panel" title="收起 / 展开相关歌曲"><svg width="18" height="18" viewBox="0 0 14 14"><path d="M9 2.5 4.5 7 9 11.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
           <div class="gbar"><span class="gseg" data-g="view"></span><span class="gseg small" data-g="timeax"></span>
@@ -4039,6 +4413,7 @@
     },
     close() {
       const g = Graph.el(); if (!g) return;
+      Covers.dropGraph();
       setTimeout(() => { ToTop.update(); Graph.syncFooter(); }, 0);
       Graph.sel = null; Graph.showCard(null);
       if (Drawer.el() && Drawer.el().classList.contains('open')) Drawer.close();   // the drawer belonged to the graph
@@ -4081,9 +4456,11 @@
         } catch (e) { toast(e.message); }
       }
       Graph._filtered = fconds.length;
+      if (srcs.length === 1) req.fav_pid = srcs[0];   // 收藏时间 follows the scope like the list does: one list = when it went into that list
       let data;
       try { data = await rpc('graph2', req); } catch (e) { toast(e.message); return; }
       Graph.counts = data.counts || {};
+      Graph.favLabel = data.fav_label || '收藏时间';
       const old = keepPositions ? Graph.byId : new Map();
       Graph.adj = new Map();
       for (const [a, b, k] of data.edges) {
@@ -4111,7 +4488,7 @@
       if (gs.view === 'time') {
         Graph.layoutTimeline();
         const shown = Graph.nodes.filter((n) => !n.hidden).length, miss = Graph.nodes.filter((n) => !n.t && !(!showIso && n.deg === 0)).length;
-        Graph.setStat(`${shown} 首歌${miss ? ` · ${miss} 首没有${gs.time === 'release' ? '发行日期' : '初听日期'}` : ''}${isoNote}${Graph.scopeLabel()}`);
+        Graph.setStat(`${shown} 首歌${miss ? ` · ${miss} 首没有${gs.time === 'release' ? '发行日期' : gs.time === 'fav' ? (Graph.favLabel || '收藏时间') : '初听日期'}` : ''}${isoNote}${Graph.scopeLabel()}`);
         g.querySelector('.gempty').innerHTML = shown ? '' : '没有日期数据';
         Graph.alpha = 0; Graph.fit(); Graph.redraw();
         return;
@@ -4263,7 +4640,7 @@
       if (tb) {
         // same width in both states: the arrow is always there, just invisible outside the timeline
         tb.innerHTML = `时间线<svg width="9" height="9" viewBox="0 0 10 10" style="margin-left:4px;opacity:${gs.view === 'time' ? '.6' : '0'}"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
-        tb.title = gs.view === 'time' ? `横轴：${gs.time === 'listen' ? '第一次听' : '发行日期'}` : '';
+        tb.title = gs.view === 'time' ? `横轴：${gs.time === 'listen' ? '第一次听' : gs.time === 'fav' ? (Graph.favLabel || '收藏时间') : '发行日期'}` : '';
       }
       const picked = ['playlist', 'liked', 'all'].filter((k) => (gs.scopes || {})[k]);
       const scopeName = picked.length > 1 ? String(picked.length) : SCOPE_LABEL[picked[0] || 'all'];
@@ -4291,7 +4668,7 @@
       const radio = (act, cur, opts) => opts.map(([k, l, sub]) => `<div class="it ${cur === k ? 'on' : ''}" data-gact="${act}" data-v="${k}"><span class="rd"></span><span class="t">${l}${sub ? `<span class="sub">${sub}</span>` : ''}</span></div>`).join('');
       const seg = (act, cur, opts) => `<span class="gseg">${opts.map(([k, l]) => `<button data-gact="${act}" data-v="${k}" class="${cur === k ? 'on' : ''}">${l}</button>`).join('')}</span>`;
       if (which === 'timeax') {
-        m.innerHTML = radio('time', gs.time, [['release', '发行日期'], ['listen', '第一次听']]);
+        m.innerHTML = radio('time', gs.time, [['release', '发行日期'], ['listen', '第一次听'], ['fav', Graph.favLabel || '收藏时间']]);
       } else if (which === 'scope') {
         const pl = Graph._srcList || NCM.currentPlaylist(), sc = gs.scopes || {};
         m.innerHTML = [['liked', '我喜欢', ''], ['all', '全部歌曲', ''], ['playlist', '当前歌单', pl ? pl.name : '']]
@@ -4328,7 +4705,7 @@
             <span class="gseg wide2"><button data-gact="relmode" data-v="direct" class="${two ? '' : 'on'}">直接相关 ${direct.length}</button><button data-gact="relmode" data-v="two" class="${two ? 'on' : ''}" title="再加上和这些歌相关的歌">整个团块 ${cnt2}</button></span>
 </div>
           <div class="glist">${list.map((r) => `<div class="gi" data-gpick="${esc(String(r.node.id))}">
-              ${r.node.cover ? `<img src="${esc(coverUrl(r.node.cover, 60))}">` : '<span class="ph"></span>'}
+              ${r.node.cover ? Covers.html(r.node.cover, Covers.S) : '<span class="ph"></span>'}
               <div class="t"><div class="nm">${esc(r.node.name)}</div><div class="ar">${esc(r.node.artists || '')}</div></div>
               <div class="ks">${r.via ? `<span class="k via" title="通过「${esc(r.via.name)}」间接相关">经由 ${esc(r.via.name.length > 8 ? r.via.name.slice(0, 7) + '…' : r.via.name)}</span>` : r.kinds.map((k) => `<span class="k" style="--c:${edgeStyle(k.k).color}">${esc(edgeStyle(k.k).label)}${k.pct != null ? ` <b>${k.pct}%</b>` : k.rank != null ? ` <b>第${k.rank}位</b>` : k.lists ? ` <b>${k.lists}个歌单</b>` : ''}</span>`).join('')}</div>
             </div>`).join('') || '<div class="gempty2">没有相关的歌</div>'}</div>
@@ -4408,9 +4785,11 @@
       Graph.tween({ s, x: cx - (cx - Graph.view.x) * (s / Graph.view.s), y: cy - (cy - Graph.view.y) * (s / Graph.view.s) }, 220);
     },
     select(n) {
-      if (Graph.relMode === 'two' && Graph.only && (!n || !Graph.only.has(n.id))) { Graph.only = null; Graph.relMode = 'direct'; }
-      else if (Graph.relMode === 'two' && n && Graph.sel && n.id !== Graph.sel.id) { Graph.relMode = 'direct'; Graph.only = null; }
+      // 整个团块 stays on when another song is picked: the cluster is worked out again around the new song
+      const keepTwo = Graph.relMode === 'two' && n && n.type === 'song';
+      if (Graph.relMode === 'two' && !keepTwo) { Graph.only = null; Graph.relMode = 'direct'; }
       Graph.sel = n || null;
+      if (keepTwo) Graph.setOnly(n, false);
       if (!n) { Graph.link = null; const t = Graph.el().querySelector('.gsel'); if (t) t.style.display = 'none'; if (Drawer.el() && Drawer.el().classList.contains('open')) Drawer.close(); }
       Graph.showCard(n); Graph.setBg(n && n.type === 'song' ? n : null); Graph.redraw();
       if (n && n.type === 'song' && Drawer.el() && Drawer.el().classList.contains('open') && Drawer.song && String(Drawer.song.id) !== String(n.id)) Drawer.open(n.id, null);
@@ -4420,8 +4799,9 @@
     // NetEase's player bar floats above the open graph; see-through while the blurred cover is showing
     syncFooter() {
       const f = Graph.footer(), g = Graph.el();
-      if (!f) return;
       const open = !!(g && g.classList.contains('open')) && !Graph._behind;
+      document.documentElement.classList.toggle('mn-graph-open', open);   // NetEase's side sheets (play queue) go above it too
+      if (!f) return;
       f.classList.toggle('mn-above', open);
       f.classList.toggle('mn-onart', open && !!Graph.dark);   // on the night sky / a cover, the player bar goes see-through
     },
@@ -4460,17 +4840,15 @@
       }
       if (Graph._bgId === n.id) return;
       Graph._bgId = n.id;
-      const url = coverUrl(n.cover, 300);
-      const pre = new Image();
-      pre.onload = () => {
-        if (Graph._bgId !== n.id) return;
+      const show = (e) => {
+        if (Graph._bgId !== n.id || e.state !== 'ok') return;
         Graph._bgi = (Graph._bgi || 0) ^ 1;
         const on = layers[Graph._bgi], off = layers[Graph._bgi ^ 1];
-        on.style.backgroundImage = `url("${url}")`;
+        on.style.backgroundImage = `url("${e.src}")`;
         on.classList.add('on'); off.classList.remove('on');
         g.classList.add('dark'); Graph.dark = true; Graph.cover = true; Graph.redraw(); Graph.syncFooter();
       };
-      pre.src = url;
+      Covers.want(n.cover, Covers.S, 2, show);   // blurred this much, the small picture looks the same
     },
     async reloadKeepSel(refit) {
       const id = Graph.sel && Graph.sel.id;
@@ -4482,7 +4860,7 @@
       Graph.redraw();
     },
     // "只看它的关联": the song plus everything within two steps of it
-    setOnly(n) {
+    setOnly(n, refit = true) {
       if (!n) { Graph.only = null; Graph.relMode = 'direct'; Graph.redraw(); Graph.fit(true); Graph.showCard(Graph.sel); return; }
       const keep = new Set([n.id]);
       let frontier = [n.id];
@@ -4492,7 +4870,12 @@
         frontier = nxt;
       }
       Graph.only = keep;
-      Graph.redraw(); Graph.fit(true); Graph.showCard(n);
+      Graph.redraw(); if (refit) Graph.fit(true); Graph.showCard(n);
+    },
+    // frame the open cluster (整个团块) or fly to the song (直接相关)
+    focusSel(n, scale) {
+      if (Graph.relMode === 'two' && Graph.only) Graph.fit(true, [...Graph.only].map((id) => Graph.byId.get(id)).filter((x) => x && Graph.visible(x)));
+      else Graph.flyTo(n, scale);
     },
     fit(animate, nodes) {
       const c = Graph.el().querySelector('canvas');
@@ -4580,7 +4963,7 @@
 
     // Time view: x is the exact date, one row per group, dots stacked so none overlap. No physics, so positions are exact.
     layoutTimeline() {
-      const gs = Graph.gs, key = gs.time === 'release' ? 'release' : 'listen_ms';
+      const gs = Graph.gs, key = gs.time === 'release' ? 'release' : gs.time === 'fav' ? 'fav' : 'listen_ms';
       const songs = Graph.nodes.filter((n) => n.type === 'song');
       const dated = [];
       for (const n of songs) { const t = Number(n[key]) || 0; n.t = t > 366 * DAY ? t : 0; n.hidden = !n.t; if (n.t) dated.push(n); }
@@ -4644,6 +5027,22 @@
       };
       p.r = requestAnimationFrame(step);
     },
+    // zooming is eased in the same way, around the point under the cursor. `d`: how far, as a logarithm of the scale
+    smoothZoom(d, mx, my) {
+      const p = Graph._sz || (Graph._sz = { d: 0, r: 0 });
+      p.d += d; p.mx = mx; p.my = my;
+      if (p.r) return;
+      const step = () => {
+        const k = Math.abs(p.d) < 0.004 ? p.d : p.d * 0.35, v = Graph.view;
+        const s = Math.min(4, Math.max(0.05, v.s * Math.exp(k)));
+        v.x = p.mx - (p.mx - v.x) * (s / v.s); v.y = p.my - (p.my - v.y) * (s / v.s); v.s = s;
+        p.d -= k;
+        p.r = p.d && Graph.el().classList.contains('open') ? requestAnimationFrame(step) : 0;
+        if (!p.r) p.d = 0;
+        Graph.redraw();
+      };
+      p.r = requestAnimationFrame(step);
+    },
     // momentum after a pan: velocity in px/ms, eased out over roughly half a second
     glide(vx, vy) {
       cancelAnimationFrame(Graph._glideR); Graph._glideR = 0;
@@ -4661,17 +5060,16 @@
       Graph._glideR = requestAnimationFrame(step);
     },
 
-    imgs: new Map(),
-    img(n) {
+    // the picture for a dot on screen: the small one first, a sharper one when it is drawn big. `far`: from the middle of the screen
+    img(n, pr, px, far) {
       if (!n.cover) return null;
-      let e = Graph.imgs.get(n.cover);
-      if (!e) {
-        e = { ok: false, img: new Image() };
-        e.img.onload = () => { e.ok = true; Graph.redraw(); };
-        e.img.src = coverUrl(n.cover, 120);
-        Graph.imgs.set(n.cover, e);
+      const small = Covers.entry(n.cover, Covers.S), e = px > 120 && small.state === 'ok' ? Covers.entry(n.cover, Covers.L) : small;
+      if (e.state !== 'ok' && !(e.state === 'fail' && Date.now() - e.at < Covers.RETRY)) {
+        e.far = far;
+        Covers.want(n.cover, e.px, pr, e.asked ? null : () => { e.asked = false; if (!dead) Graph.redraw(); });
+        e.asked = e.state === 'wait' || e.state === 'load';
       }
-      return e.ok ? e.img : null;
+      return e.img || small.img;
     },
 
     // the night sky behind the graph, in layers that drift a little as the graph is moved (far ones least):
@@ -4771,17 +5169,61 @@
       const mx = sky.M * W, my = sky.M * H, cl = (v, m) => Math.max(-m, Math.min(m, v));
       ctx.drawImage(sky.cv, Math.round((-mx + cl(ox * 0.025, mx)) * dpr), Math.round((-my + cl(oy * 0.025, my)) * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      const wrap = (v, m) => ((v % m) + m) % m;
+      const wrap = (v, m) => ((v % m) + m) % m, calm = Graph.still();
       for (const st of sky.stars) {
         // nearer stars move more, and spread a little when zooming in
         const k = 1 + zl * st.d * 1.5;
-        const px = wrap(W / 2 + (st.x - W / 2) * k + ox * st.d * 2, W), py = wrap(H / 2 + (st.y - H / 2) * k + oy * st.d * 2, H);
-        ctx.globalAlpha = st.a; ctx.fillStyle = st.c;
+        const px = st.px = wrap(W / 2 + (st.x - W / 2) * k + ox * st.d * 2, W), py = st.py = wrap(H / 2 + (st.y - H / 2) * k + oy * st.d * 2, H);
+        ctx.globalAlpha = calm || !Graph.twinkler(st, 0.6) ? st.a : st.a * 0.5;   // the rest of its light comes and goes: see twinkle() ctx.fillStyle = st.c;
         if (st.g) {
           ctx.globalAlpha = st.a * 0.22; ctx.drawImage(glow(st.c), px - st.r * 6, py - st.r * 6, st.r * 12, st.r * 12);
           ctx.globalAlpha = st.a;
         }
         ctx.beginPath(); ctx.arc(px, py, st.r, 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    },
+
+    // ---- twinkling: a thin layer over the graph, so the graph itself needn't be drawn again for it.
+    // Only the background stars, and about three in five of them: each breathes at its own pace (two waves that
+    // never line up), the rest stay still. The songs don't twinkle: with so many of them it gets restless.
+    still() { return !!(Graph._rm || (Graph._rm = window.matchMedia('(prefers-reduced-motion: reduce)'))).matches; },
+    twinkling() { return !dead && Graph.dark && !Graph.cover && !Graph.still() && Graph.el().classList.contains('open'); },
+    twinkler(o, share) { if (o._tk == null) o._tk = Math.random(); return o._tk < share; },
+    wave(o, t) {
+      if (o._w1 == null) { o._w1 = 0.35 + Math.random() * 0.65; o._w2 = 0.9 + Math.random() * 1.1; o._p1 = Math.random() * 6.283; o._p2 = Math.random() * 6.283; }
+      return Math.sin(t * o._w1 + o._p1) * 0.6 + Math.sin(t * o._w2 + o._p2) * 0.4;
+    },
+    twinkle() {
+      const on = Graph.twinkling();
+      if (!on) { if (Graph._twOn) { Graph._twOn = false; const c = Graph.el().querySelector('.gtw'); c.width = c.width; } return; }
+      Graph.drawTwinkle();
+      if (Graph._twR) return;
+      let last = performance.now();
+      const step = (now) => {
+        Graph._twR = 0;
+        if (!Graph.twinkling()) { Graph.twinkle(); return; }
+        if (now - last >= 40) { last = now; Graph.drawTwinkle(); }   // about 24 a second is plenty for something this slow
+        Graph._twR = requestAnimationFrame(step);
+      };
+      Graph._twR = requestAnimationFrame(step);
+    },
+    drawTwinkle() {
+      const main = Graph.el().querySelector('canvas'), c = Graph.el().querySelector('.gtw'), ctx = c.getContext('2d'), dpr = Graph.dpr || 1;
+      if (c.width !== main.width || c.height !== main.height) { c.width = main.width; c.height = main.height; }
+      Graph._twOn = true;
+      const t = performance.now() / 1000;
+      ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, c.width, c.height);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      for (const st of (Graph._sky && Graph._sky.stars) || []) {
+        if (!Graph.twinkler(st, 0.6)) continue;
+        const v = Graph.wave(st, t);
+        if (v <= 0 || st.px == null) continue;
+        // these stars are under a pixel or two wide: without a little glow at the brightest moment nobody would see it
+        const g = st.r * 5;
+        ctx.globalAlpha = 0.45 * v * v; ctx.drawImage(glow(st.c), st.px - g, st.py - g, g * 2, g * 2);
+        ctx.globalAlpha = Math.min(1, (0.25 + st.a * 1.4) * v); ctx.fillStyle = st.c;
+        ctx.beginPath(); ctx.arc(st.px, st.py, st.r * (1 + 0.5 * v), 0, Math.PI * 2); ctx.fill();
       }
       ctx.globalAlpha = 1;
     },
@@ -4899,6 +5341,9 @@
         ctx.beginPath(); ctx.moveTo(Graph.link.x, Graph.link.y); ctx.lineTo(Graph.hover.x, Graph.hover.y); ctx.stroke(); ctx.setLineDash([]);
       }
       // nodes
+      Covers.dropGraph();
+      const vw = c.clientWidth, vh = c.clientHeight;
+      const onScreen = (n, R) => { const px = n.x * s + x, py = n.y * s + y, m = R * s; return px > -m && py > -m && px < vw + m && py < vh + m; };
       for (const n of Graph.nodes) {
         if (!Graph.visible(n)) continue;
         const dim = (hot && n !== hot && !near.has(n.id)) || (q && !match(n));
@@ -4917,7 +5362,7 @@
         }
         const lit = n === hot || (near && near.has(n.id));
         const R = lit && hot ? Math.max(r, 9 / s) : Math.max(r, 3 / s);   // never smaller than 3px on screen; highlighted songs grow
-        const im = (R * s >= 13 || (lit && hot && R * s >= 7)) ? Graph.img(n) : null;
+        const im = (R * s >= 13 || (lit && hot && R * s >= 7)) && onScreen(n, R) ? Graph.img(n, lit && hot ? 1 : 0, R * s * 2 * dpr, Math.hypot(n.x * s + x - vw / 2, n.y * s + y - vh / 2)) : null;   // only what can be seen is fetched
         if (im) {
           ctx.save(); ctx.beginPath(); ctx.arc(n.x, n.y, R, 0, Math.PI * 2); ctx.clip();
           ctx.drawImage(im, n.x - R, n.y - R, R * 2, R * 2); ctx.restore();
@@ -4959,6 +5404,7 @@
           ctx.beginPath(); ctx.arc(n.x, n.y, R + 4 / s, 0, Math.PI * 2); ctx.stroke();
         }
       }
+      Covers.wait[0].sort((a, b) => a.far - b.far);   // from the middle outwards
       // the song under the cursor: a ring around it (its lines only appear after a click)
       const hv = Graph.hover;
       if (hv && hv.type === 'song' && Graph.visible(hv) && hv !== hot) {
@@ -4987,6 +5433,7 @@
         const lit = hot && (n === hot || (near && near.has(n.id)));
         ctx.fillText(label, n.x, n.y + (lit ? Math.max(Graph.radius(n), 9 / s) : Graph.radius(n)) + 3 / s);
       }
+      Graph.twinkle();
     },
 
     at(ev) {
@@ -5111,16 +5558,12 @@
         const rect = c.getBoundingClientRect();
         const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
         clearTimeout(Graph._fitT);
-        // trackpad: two fingers move the picture, pinch zooms (it arrives as ctrl + wheel).
-        // A mouse wheel (whole notches) still zooms.
-        const notch = ev.deltaMode !== 0 || (ev.deltaX === 0 && ev.wheelDeltaY && Math.abs(ev.wheelDeltaY) % 120 === 0);
-        if (!ev.ctrlKey && !notch) { Graph.smoothPan(-ev.deltaX, -ev.deltaY); return; }
-        const k = Math.exp(-ev.deltaY * (ev.ctrlKey ? 0.01 : 0.0015));
-        const s = Math.min(4, Math.max(0.05, Graph.view.s * k));
-        Graph.view.x = mx - (mx - Graph.view.x) * (s / Graph.view.s);
-        Graph.view.y = my - (my - Graph.view.y) * (s / Graph.view.s);
-        Graph.view.s = s;
-        Graph.redraw();
+        // scrolling zooms around the pointer, whatever the device: a mouse with smooth scrolling can't be told from a
+        // trackpad. Dragging moves the picture; so does Shift + scrolling.
+        const unit = ev.deltaMode === 1 ? 32 : ev.deltaMode === 2 ? 300 : 1, dx = ev.deltaX * unit, dy = ev.deltaY * unit;
+        if (ev.shiftKey && !ev.ctrlKey) { Graph.smoothPan(-dx, -dy); return; }
+        // a pinch arrives as ctrl + wheel, in much smaller steps
+        Graph.smoothZoom(ev.ctrlKey ? -dy * 0.01 : -Math.max(-150, Math.min(150, dy)) * 0.0025, mx, my);
       }, { passive: false });
       window.addEventListener('resize', Graph._rs = () => {
         if (!g.classList.contains('open')) return;
@@ -5304,7 +5747,7 @@
         return;
       }
       Graph.select(node);
-      if (node.type === 'song') Graph.flyTo(node, Math.max(Graph.view.s, Graph.gs.view === 'time' ? 1.2 : 1.1));
+      if (node.type === 'song') Graph.focusSel(node, Math.max(Graph.view.s, Graph.gs.view === 'time' ? 1.2 : 1.1));
     },
 
     showCard(node) {
@@ -5318,7 +5761,7 @@
         card.innerHTML = `<div class="info"><div class="nm" style="color:${ATTR_COLOR[node.type]}">${ATTR_LABEL[node.type]}：${esc(node.name)}</div><div class="ar">图中有 ${node.count} 首</div></div>
           <div class="acts"><button class="btn primary" data-gact="attr-filter">在当前歌单筛选</button><button class="btn" data-gact="uncard" title="关闭">✕</button></div>`;
       } else {
-        card.innerHTML = `${node.cover ? `<img src="${esc(coverUrl(node.cover, 120))}">` : '<span class="ph"></span>'}
+        card.innerHTML = `${node.cover ? Covers.html(node.cover, Covers.L) : '<span class="ph"></span>'}
           <div class="info"><div class="nm">${esc(node.name)}</div><div class="ar">${esc(node.artists || '')}</div></div>
           <div class="acts"><button class="btn primary" data-gact="play">▶ 播放</button><button class="btn" data-gact="locate">定位</button>
             <button class="btn" data-gact="detail">详情</button>
@@ -5428,15 +5871,10 @@
       const label = `「${n.name}」${Graph.relMode === 'two' ? '所在团块的' : '和相关的'} ${ids.length} 首歌`;
       try {
         const order = [String(n.id), ...ids.map(String).filter((x) => x !== String(n.id))];
-        const songs = [];
-        for (let i = 0; i < order.length; i += 400) {
-          const d = await post('/api/v3/song/detail', { c: JSON.stringify(order.slice(i, i + 400).map((id) => ({ id }))) });
-          const byId = new Map((d.songs || []).map((x) => [String(x.id), x]));
-          for (const id of order.slice(i, i + 400)) if (byId.has(id)) songs.push(byId.get(id));
-        }
+        const songs = await songDetails(order);
         if (!songs.length) { toast('未能获取歌曲信息，请稍后再试'); return; }
         const before = Graph.queueLen();
-        await NCM.store().dispatch({ type: 'async:action/doAction', payload: { actionId: 'addToPlayList', data: { resource: {}, resourceType: 'track', from: { scene: 'artist', listData: songs } } } });
+        await listAction('addToPlayList', songs, null);
         await sleep(700);
         const after = Graph.queueLen();
         const added = after != null && before != null ? after - before : null, dup = added != null && added >= 0 ? songs.length - added : 0;
@@ -5530,7 +5968,7 @@
       if (!q) { box.style.display = 'none'; return; }
       const hits = Graph.nodes.filter((n) => n.type === 'song' && ((n.name || '').toLowerCase().includes(q) || (n.artists || '').toLowerCase().includes(q)))
         .sort((a, b) => { const sc = (n) => { const t = (n.name || '').toLowerCase(); return t === q ? 3 : t.endsWith(q) || t.startsWith(q) ? 2 : t.includes(q) ? 1 : 0; }; return sc(b) - sc(a) || b.deg - a.deg; }).slice(0, 8);
-      box.innerHTML = hits.length ? hits.map((n, i) => `<div class="r ${i === 0 ? 'sel' : ''}" data-gres="${esc(String(n.id))}">${n.cover ? `<img src="${esc(coverUrl(n.cover, 60))}">` : '<span class="ph"></span>'}
+      box.innerHTML = hits.length ? hits.map((n, i) => `<div class="r ${i === 0 ? 'sel' : ''}" data-gres="${esc(String(n.id))}">${n.cover ? Covers.html(n.cover, Covers.S) : '<span class="ph"></span>'}
           <div class="t"><div>${esc(n.name)}</div><div style="font-size:11px;opacity:.55">${esc(n.artists || '')}</div></div></div>`).join('')
         : '<div style="padding:8px 10px;font-size:12px;opacity:.5">没有匹配的歌</div>';
       box.style.display = 'block';
@@ -5540,9 +5978,9 @@
       const g = Graph.el();
       g.querySelector('.gres').style.display = 'none';
       const inp = g.querySelector('[data-gin=q]'); inp.value = ''; inp.blur(); Graph.q = '';
-      if (Graph.only && !Graph.only.has(n.id)) Graph.only = null;
+      if (Graph.only && !Graph.only.has(n.id) && Graph.relMode !== 'two') Graph.only = null;
       Graph.select(n);
-      Graph.flyTo(n, Math.max(Graph.view.s, 1.5));
+      Graph.focusSel(n, Math.max(Graph.view.s, 1.5));
     },
   };
   api.Graph = Graph;
@@ -5657,7 +6095,7 @@
     timers.push(setInterval(() => { try { Graph.watchVinyl(); } catch (e) { /* ignore */ } }, 150));
     timers.push(setInterval(onRoute, 1000));
     // 历史日推 switches dates by showing another table without new rows: keep the bar and header on the visible one
-    timers.push(setInterval(() => { try { if (!dead && document.querySelector('#page_pc_his_daily_recommend, #page_pc_artist')) { Bar.ensure(); Cols.header(); Layout.update(); } } catch (e) { /* ignore */ } }, 700));
+    timers.push(setInterval(() => { try { if (!dead && document.querySelector('#page_pc_his_daily_recommend, #page_pc_artist, #page_pc_album')) { Bar.ensure(); Cols.header(); Layout.update(); } } catch (e) { /* ignore */ } }, 700));
     timers.push(setInterval(ping, 15000));
     rpc('get_meta', { key: 'columns' }).then((v) => { if (v && typeof v === 'object') { colOn = Object.assign({}, COL_DEFAULT, v); Cols.reset(); } }).catch(() => {});
     rpc('get_meta', { key: 'col_widths' }).then((v) => { if (v && typeof v === 'object') { colW = v; Layout.update(); } }).catch(() => {});
@@ -5687,6 +6125,7 @@
     document.documentElement.classList.remove('mn-dark');
     document.querySelectorAll('.mn-native-search').forEach((n) => n.classList.remove('mn-native-search'));
     document.querySelectorAll('footer.mn-above, footer.mn-onart').forEach((n) => n.classList.remove('mn-above', 'mn-onart'));
+    document.documentElement.classList.remove('mn-graph-open');
     document.querySelectorAll('.thead.mn-pin, .thead.mn-pinned').forEach((n) => { n.classList.remove('mn-pin', 'mn-pinned'); n.style.transform = ''; n.style.background = ''; });
     document.querySelectorAll('[data-mn-cols]').forEach((n) => { delete n.dataset.mnCols; delete n.dataset.mnSig; });
     dead = true;

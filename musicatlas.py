@@ -41,12 +41,28 @@ from cdp import CDP, list_targets  # noqa: E402
 import importlib  # noqa: E402
 import db as dbmod  # noqa: E402
 
-VERSION = "1.0.0"
+VERSION = "1.0.5"
 BINDING = "__musicnotion_rpc"
 APP_NAME = "NeteaseMusic"   # macOS
 WIN_EXE = "cloudmusic.exe"  # Windows
-DATA_DIR = os.environ.get("MUSICNOTION_HOME") or os.path.join(HERE, "data")
-OLD_DATA_DIR = os.path.expanduser("~/Library/Application Support/MusicNotion")
+
+
+def data_home():
+    """Where your data lives. Fixed per computer (not next to the code), so the program folder can be
+    moved, replaced or deleted without touching it."""
+    env = os.environ.get("MUSICATLAS_HOME") or os.environ.get("MUSICNOTION_HOME")
+    if env:
+        return env
+    if IS_MAC:
+        return os.path.expanduser("~/Library/Application Support/MusicAtlas")
+    if IS_WIN:
+        return os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~\\AppData\\Roaming"), "MusicAtlas")
+    return os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "MusicAtlas")
+
+
+DATA_DIR = data_home()
+LEGACY_DATA_DIRS = [os.path.join(HERE, "data"),   # 1.0.x kept data next to the code
+                    os.path.expanduser("~/Library/Application Support/MusicNotion")]   # v0.1
 RECON_DIR = os.path.join(DATA_DIR, "recon")
 PROBE_DIR = os.path.join(HERE, "dev", "probes")
 # developer extras: probe scripts run only while dev/probes exists; network sampling only with dev/network
@@ -212,6 +228,7 @@ class Bridge:
             "recon_dom": self.recon_dom,
             "export_now": lambda p: self.export_backup(),
             "open_backup_folder": lambda p: self.open_folder(BACKUP_DIR),
+            "open_data_folder": lambda p: self.open_folder(DATA_DIR),
             "backup_info": lambda p: {"xlsx": XLSX_PATH if os.path.exists(XLSX_PATH) else None,
                                       "exported_at": self.exported_at, "dirty": self.dirty_since is not None},
             "recon_network": lambda p: list(self.network)[-int(p.get("limit", 40)):],
@@ -497,6 +514,7 @@ def status(port):
     with open(PANEL_PATH, encoding="utf-8") as f:
         disk = panel_version(f.read())
     print(f"代码目录：{HERE}")
+    print(f"数据目录：{DATA_DIR}")
     print(f"磁盘上的面板版本：v{disk}，脚本版本：{VERSION}")
     procs = other_bridges()
     table = processes()
@@ -522,25 +540,238 @@ def status(port):
         print("→ 一切正常")
 
 
-def migrate_old_data():
-    """v0.1 kept data in ~/Library/Application Support; move it next to the code."""
+def db_summary(path):
+    """(songs, notes, rated, last change) of a database, read-only; None if it can't be read."""
+    import sqlite3
+    if not os.path.exists(path):
+        return None
+    # before opening: reading a WAL database can touch its -wal / -shm files
+    mt = max(os.path.getmtime(p) for p in (path, path + "-wal") if os.path.exists(p))
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            q = lambda sql: c.execute(sql).fetchone()[0]
+            songs = q("SELECT COUNT(*) FROM songs WHERE name IS NOT NULL")
+            notes = q("SELECT COUNT(*) FROM songs WHERE note IS NOT NULL AND note != ''")
+            rated = q("SELECT COUNT(*) FROM songs WHERE rating IS NOT NULL")
+        finally:
+            c.close()
+    except Exception:
+        return None
+    return {"songs": songs, "notes": notes, "rated": rated, "mtime": mt}
+
+
+def copy_database(src, dst):
+    """Copy a database safely (SQLite's own backup, so a half-written -wal can't get lost) and check it.
+    Never overwrites: an existing dst is set aside as music.db.replaced-<time> first. Returns the summary."""
+    import sqlite3
+    before = db_summary(src)
+    if before is None:
+        raise RuntimeError(f"读不了这个数据库：{src}")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".copying"
+    for p in (tmp, tmp + "-wal", tmp + "-shm"):
+        if os.path.exists(p):
+            os.remove(p)
+    a = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=10)
+    b = sqlite3.connect(tmp)
+    try:
+        a.backup(b)
+        b.execute("PRAGMA journal_mode=DELETE")   # one self-contained file, no -wal beside it
+        ok = b.execute("PRAGMA integrity_check").fetchone()[0]
+    finally:
+        a.close()
+        b.close()
+    after = db_summary(tmp)
+    if ok != "ok" or not after or after["songs"] != before["songs"] or after["notes"] != before["notes"]:
+        os.remove(tmp)
+        raise RuntimeError("复制后核对没通过，原数据没有动。")
+    if os.path.exists(dst):
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for ext in ("", "-wal", "-shm"):
+            if os.path.exists(dst + ext):
+                os.replace(dst + ext, f"{dst}.replaced-{stamp}{ext}")
+    os.replace(tmp, dst)
+    return before
+
+
+def copy_extras(src_dir, dst_dir):
+    """The table backup and daily snapshots, without overwriting anything already there."""
     import shutil
-    if os.environ.get("MUSICNOTION_HOME") or not os.path.isdir(OLD_DATA_DIR):
+    src = os.path.join(src_dir, "backup")
+    if not os.path.isdir(src):
         return
-    if os.path.exists(os.path.join(DATA_DIR, "music.db")):
-        return
-    shutil.copytree(OLD_DATA_DIR, DATA_DIR, dirs_exist_ok=True)
-    log("已把旧数据复制到：", DATA_DIR, "（旧目录保留未删）")
+    for root, _, files in os.walk(src):
+        rel = os.path.relpath(root, src_dir)
+        os.makedirs(os.path.join(dst_dir, rel), exist_ok=True)
+        for f in files:
+            d = os.path.join(dst_dir, rel, f)
+            if not os.path.exists(d):
+                try:
+                    shutil.copy2(os.path.join(root, f), d)
+                except OSError:
+                    pass
+
+
+MOVED_NOTE = "数据已搬走.txt"
+
+
+def leave_note(old_dir, new_dir):
+    try:
+        with open(os.path.join(old_dir, MOVED_NOTE), "w", encoding="utf-8") as f:
+            f.write(f"Music Atlas 的数据从 1.0.3 起放在：\n{new_dir}\n\n这里的文件是搬家前的旧副本，没有被删除。\n"
+                    "想删掉这个文件夹的话，请先确认新位置一切正常，并重新运行一次安装程序（或 install-autostart），"
+                    "因为以前设置的开机启动可能还在往这里写日志。\n")
+    except OSError:
+        pass
+
+
+def is_blank(info):
+    """A database with no songs yet: made by a first start, nothing in it to lose."""
+    return bool(info) and not info["songs"] and not info["notes"] and not info["rated"]
+
+
+def chose_fresh(path):
+    """True if this database was started empty on purpose (「从头开始」 in the installer)."""
+    import sqlite3
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            return c.execute("SELECT 1 FROM meta WHERE key='fresh_start'").fetchone() is not None
+        finally:
+            c.close()
+    except Exception:
+        return False
+
+
+def start_fresh(path):
+    """An empty database that says it is meant to be empty, so older data is not brought in again."""
+    lib = dbmod.Library(path)
+    with lib.conn:
+        lib.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('fresh_start', '1')")
+    lib.conn.close()
+
+
+def has_program(folder):
+    return any(os.path.exists(os.path.join(folder, n)) for n in ("musicatlas.py", "musicnotion.py", "panel.js"))
+
+
+def service_dir():
+    """macOS: the program folder the login item was set up with (an older version may live elsewhere)."""
+    p = os.path.expanduser("~/Library/LaunchAgents/com.musicnotion.bridge.plist")
+    if not IS_MAC or not os.path.exists(p):
+        return None
+    try:
+        import plistlib
+        with open(p, "rb") as f:
+            pl = plistlib.load(f)
+        return pl.get("WorkingDirectory") or next(
+            (os.path.dirname(a) for a in pl.get("ProgramArguments") or [] if a.endswith(".py")), None)
+    except Exception:
+        return None
+
+
+def running_dirs(pids):
+    """Program folders of the bridges with these PIDs, read from their command lines."""
+    procs, out = processes(), []
+    for pid in pids:
+        m = re.search(r'((?:[A-Za-z]:)?[\\/][^"]*?)[\\/]music(?:atlas|notion)\.py', _after_exe(procs.get(pid, (0, ""))[1]))
+        if m:
+            out.append(m.group(1))
+    return out
+
+
+def _after_exe(cmd):
+    """The command line without the interpreter (whose own path may hold spaces)."""
+    m = re.match(r'\s*(?:"[^"]*"|.*?python[\w.]*(?:\.exe)?)\s+(.*)', cmd, re.I | re.S)
+    return m.group(1) if m else cmd
+
+
+def old_data_dirs(extra=()):
+    """Every folder an earlier version may have kept its data in, most likely first. `extra`: known program folders."""
+    home = os.path.expanduser("~")
+    programs = [HERE, *extra, service_dir(), os.path.join(home, "MusicAtlas"), os.path.join(home, "MusicNotion")]
+    # a new version unpacked beside the old one, or under another name in the home folder. Desktop, Documents and
+    # Downloads are left out unless the program itself is there: macOS would ask for permission to look inside
+    private = {"desktop", "documents", "downloads", "library", "movies", "music", "pictures", "applications", "public"}
+    for parent in dict.fromkeys((os.path.dirname(HERE), home)):
+        try:
+            names = sorted(os.listdir(parent))
+        except OSError:
+            continue
+        for n in names:
+            if not n.startswith(".") and n.lower() not in private and has_program(os.path.join(parent, n)):
+                programs.append(os.path.join(parent, n))
+    dirs = [os.path.join(p, "data") for p in programs if p] + LEGACY_DATA_DIRS[1:]
+    out, seen = [], {os.path.normcase(os.path.realpath(DATA_DIR))}
+    for d in dirs:
+        key = os.path.normcase(os.path.realpath(d))
+        if key not in seen and os.path.exists(os.path.join(d, "music.db")):
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def pick_old_data(dirs):
+    """The copy to carry on with when nobody can be asked: one with your own notes or ratings before one without,
+    one still in use before one already moved away from, then the latest change."""
+    best = None
+    for d in dirs:
+        info = db_summary(os.path.join(d, "music.db"))
+        if not info or is_blank(info):
+            continue
+        rank = (bool(info["notes"] or info["rated"]), not os.path.exists(os.path.join(d, MOVED_NOTE)), info["mtime"])
+        if best is None or rank > best[0]:
+            best = (rank, d, info)
+    return best and best[1:]
+
+
+def migrate_old_data(extra=()):
+    """Bring over the data from wherever an older version kept it, if the fixed data folder has none yet.
+    The installer does this with a choice; this covers every other way of updating (replacing files, a new
+    folder, running install-autostart). Returns True if data was brought over."""
+    if os.environ.get("MUSICATLAS_HOME") or os.environ.get("MUSICNOTION_HOME"):
+        return False
+    dst = os.path.join(DATA_DIR, "music.db")
+    if os.path.exists(dst) and (not is_blank(db_summary(dst)) or chose_fresh(dst)):
+        return False
+    dirs = old_data_dirs(extra)
+    while dirs:
+        found = pick_old_data(dirs)
+        if not found:
+            return False
+        old, _ = found
+        try:
+            s = copy_database(os.path.join(old, "music.db"), dst)
+        except Exception as e:
+            log(f"搬数据出错（{old}）：", e)
+            dirs.remove(old)   # try the next best copy
+            continue
+        copy_extras(old, DATA_DIR)
+        leave_note(old, DATA_DIR)
+        log(f"已找到以前的数据：{old}")
+        log(f"已复制到：{DATA_DIR}（{s['songs']} 首歌、{s['notes']} 条备注、{s['rated']} 个评分；旧文件保留未删）")
+        for d in dirs:
+            if d != old:
+                log(f"另外还有一份没有使用：{d}")
+        return True
+    return False
 
 
 def run(args):
-    migrate_old_data()
     os.makedirs(DATA_DIR, exist_ok=True)
-    take_over()
+    was_running = running_dirs(other_bridges())
+    take_over()   # first: the copy that is running now must let go of the database before it is copied
+    migrate_old_data(was_running + ([args.old_dir] if args.old_dir else []))
+    if args.migrate_only:
+        s = db_summary(os.path.join(DATA_DIR, "music.db"))
+        print(f"数据：{s['songs']} 首歌、{s['notes']} 条备注、{s['rated']} 个评分（{DATA_DIR}）" if s and not is_blank(s)
+              else "没有找到以前的数据，会新建一份。")
+        return
     db_path = os.path.join(DATA_DIR, "music.db")
     dbmod.Library(db_path)  # create or upgrade the schema up front
     panel_js = read_panel()
-    log(f"Music Atlas {VERSION}（面板 v{panel_version(panel_js)}），代码目录：{HERE}")
+    log(f"Music Atlas {VERSION}（面板 v{panel_version(panel_js)}），代码目录：{HERE}，数据目录：{DATA_DIR}")
     started = self_mtimes()
 
     def restart_if_updated():
@@ -632,6 +863,8 @@ def main():
     ap.add_argument("--once", action="store_true", help="exit when the connection drops")
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument("--status", action="store_true", help="show versions and running copies, then exit")
+    ap.add_argument("--migrate-only", action="store_true", help="find and bring over data from an older version, then exit")
+    ap.add_argument("--old-dir", help="program folder of the version being replaced (looked in first for its data)")
     ap.add_argument("--log", help="append output to this file (for running without a window)")
     args = ap.parse_args()
     if args.log or sys.stdout is None:  # pythonw has no console
