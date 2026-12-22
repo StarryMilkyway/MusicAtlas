@@ -9,8 +9,12 @@ import urllib.parse
 import urllib.request
 
 
+# This computer only: a system proxy (Clash and the like) must not see these requests, it would answer them with an error.
+_direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def list_targets(port):
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json", timeout=2) as r:
+    with _direct.open(f"http://127.0.0.1:{port}/json", timeout=2) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
