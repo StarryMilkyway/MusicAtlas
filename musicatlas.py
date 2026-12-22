@@ -41,7 +41,7 @@ from cdp import CDP, list_targets  # noqa: E402
 import importlib  # noqa: E402
 import db as dbmod  # noqa: E402
 
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 BINDING = "__musicnotion_rpc"
 APP_NAME = "NeteaseMusic"   # macOS
 WIN_EXE = "cloudmusic.exe"  # Windows
@@ -206,6 +206,45 @@ def wait_for_page(port, timeout):
             return (main or pages)[0]
         time.sleep(0.5)
     return None
+
+
+MAX_LAUNCHES = 3   # reopening the client this often without reaching it won't help: stop and say why
+
+
+def ncm_version():
+    """The client's version on macOS, or None."""
+    if not IS_MAC:
+        return None
+    import plistlib
+    for base in ("/Applications", os.path.expanduser("~/Applications")):
+        try:
+            with open(os.path.join(base, APP_NAME + ".app", "Contents", "Info.plist"), "rb") as f:
+                return plistlib.load(f).get("CFBundleShortVersionString")
+        except Exception:
+            continue
+    return None
+
+
+def why_unreachable(port):
+    """What can be told about a client that was opened with the port but can't be reached."""
+    v = ncm_version()
+    ver = f"（当前版本 {v}）" if v else ""
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+    except OSError:
+        return f"网易云没有打开调试端口 {port}。可能是客户端版本不支持{ver}，请更新到官网最新版。"
+    try:
+        list_targets(port)
+    except Exception:
+        return f"端口 {port} 有程序在用，但不是网易云。请关掉占用它的程序，或换一个端口：--port 9333。"
+    return f"端口 {port} 已打开，但没有找到网易云的页面{ver}。"
+
+
+def notify(text):
+    """macOS: a system notification, since the background copy has no window. Always in the log as well."""
+    if IS_MAC:
+        run_quiet(["osascript", "-e", "on run argv", "-e", 'display notification (item 1 of argv) with title "Music Atlas"',
+                   "-e", "end run", text])
 
 
 # ---------------------------------------------------------------- bridge
@@ -784,17 +823,30 @@ def run(args):
 
     first = True
     waiting_logged = False
+    tries, gave_up = 0, False
     while True:
         restart_if_updated()
         page = wait_for_page(args.port, 1)
         if not page:
             # First run: open the client. Later: if the user reopened it without the
             # port, reopen it with the port; if it is closed, just wait quietly.
-            if not args.no_launch and ((first and not args.wait) or ncm_running()):
+            running = ncm_running()
+            if gave_up:
+                if not running:   # closed by the user: the next time it is opened gets one more try
+                    tries, gave_up = MAX_LAUNCHES - 1, False
+            elif not args.no_launch and ((first and not args.wait) or running):
                 launch_with_port(args.port)
                 page = wait_for_page(args.port, 30)
                 if not page:
-                    log("30 秒内没连上网易云，稍后重试。")
+                    tries += 1
+                    if tries < MAX_LAUNCHES:
+                        log("30 秒内没连上网易云，稍后重试。")
+                    else:
+                        gave_up = True
+                        why = why_unreachable(args.port)
+                        log("一直没连上网易云，不再自动重开。" + why)
+                        log("处理好之后，完全退出网易云再打开，会再试一次。")
+                        notify("没连上网易云，已停止自动重开。" + why)
             elif not waiting_logged:
                 log("网易云未打开，等待中（打开网易云后会自动接上）……")
                 waiting_logged = True
@@ -803,6 +855,7 @@ def run(args):
                 time.sleep(2)
                 continue
         first, waiting_logged = False, False
+        tries, gave_up = 0, False
         log("已连接：", page.get("title"), page.get("url"))
         try:
             cdp = CDP(page["webSocketDebuggerUrl"])

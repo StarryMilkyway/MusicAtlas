@@ -354,6 +354,10 @@ class Store:
         if not self.conn.execute("SELECT 1 FROM meta WHERE key='lyrics_requeued'").fetchone():
             self.conn.execute("DELETE FROM lyrics WHERE text IS NULL")
             self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('lyrics_requeued', '1')")
+        # v1.0.6: until now a lyric that failed to load was stored as empty too — ask for the empty ones once more
+        if not self.conn.execute("SELECT 1 FROM meta WHERE key='lyrics_requeued_106'").fetchone():
+            self.conn.execute("DELETE FROM lyrics WHERE text IS NULL")
+            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('lyrics_requeued_106', '1')")
         self._refresh_years()
         self.conn.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
         self.conn.commit()
@@ -604,7 +608,8 @@ class Library(Store):
         out = []
         if prefer:
             qs = ",".join("?" * len(prefer))
-            out = [r[0] for r in self.conn.execute(f"SELECT s.id FROM songs s WHERE {missing} AND s.id IN ({qs})", prefer)]
+            due = {r[0] for r in self.conn.execute(f"SELECT s.id FROM songs s WHERE {missing} AND s.id IN ({qs})", prefer)}
+            out = list(dict.fromkeys(sid for sid in prefer if sid in due))   # in the order asked for
         if len(out) < limit:
             have = set(out)
             for r in self.conn.execute(base + " LIMIT ?", (int(limit) * 2,)):
