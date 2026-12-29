@@ -1941,7 +1941,7 @@ firstSyncPending: true,   // until the first sync has put 全部歌曲 together,
       if (viewer !== Layout._v) { Layout._v = viewer; Layout.x = 0; }   // a new page starts at the left edge
       let css = '';
       for (const c of allCols()) { const w = Layout.width(c.key); css += `.mn-c-${cssKey(c.key)}{width:${w}px!important;flex:0 0 ${w}px!important;}`; }
-      for (const nk of ['title', 'album']) if (colW[nk]) css += `.td-${nk},.th-${nk}{width:${colW[nk]}px!important;flex:0 0 ${colW[nk]}px!important;max-width:none!important;}`;
+      for (const nk of ['title', 'album']) if (colW[nk]) css += `.mn-flow .td-${nk},.mn-flow .th-${nk},.mn-fakehead .th-${nk}{width:${colW[nk]}px!important;flex:0 0 ${colW[nk]}px!important;max-width:none!important;}`;
       css += '#page_pc_personalhomepage .list.mn-flow{border-top:none!important;}';   // 听歌排行: no rule above our bar
       for (const [nk] of NAT_COLS) if (!natOn(nk)) css += `.mn-flow .td-${nk},.mn-flow .th-${nk},.mn-fakehead .th-${nk}{display:none!important;}`;
       // column order: # and 标题 first, then every column in the chosen order (anything else NetEase adds goes last)
